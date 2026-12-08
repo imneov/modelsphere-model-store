@@ -1,0 +1,741 @@
+package apiserver
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"path"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/kubernetes"
+
+	"github.com/modelsphere/model-store/api/v1alpha1"
+	"github.com/modelsphere/model-store/internal/config"
+	"github.com/modelsphere/model-store/pkg/labelkey"
+)
+
+// Server serves the Console model-files plugin backend HTTP API.
+// It reads NodeModel CRs and Nodes directly from Kubernetes and triggers
+// agent actions by upserting ModelSource CRs and patching Node labels.
+type Server struct {
+	cfg        *config.Config
+	kubeClient kubernetes.Interface
+	dynClient  dynamic.Interface
+	hub        *HubClient
+	logger     *slog.Logger
+	mux        *http.ServeMux
+}
+
+type NodeSummary struct {
+	Name       string                `json:"name"`
+	Ready      bool                  `json:"ready"`
+	GPUProduct string                `json:"gpuProduct,omitempty"`
+	GPUCount   string                `json:"gpuCount,omitempty"`
+	ModelDirs  []string              `json:"modelDirs"`
+	Disks      []v1alpha1.DiskStatus `json:"disks,omitempty"`
+	ReadyCount int                   `json:"readyCount"`
+}
+
+type ModelFileItem struct {
+	ID              string              `json:"id"`
+	Key             string              `json:"key"`
+	Name            string              `json:"name"`
+	Source          string              `json:"source"`
+	SourceType      string              `json:"sourceType"`
+	Node            string              `json:"node"`
+	State           v1alpha1.ModelState `json:"state"`
+	RelPath         string              `json:"relPath"`
+	RootDir         string              `json:"rootDir"`
+	FullPath        string              `json:"fullPath"`
+	Format          string              `json:"format,omitempty"`
+	SizeBytes       int64               `json:"sizeBytes"`
+	DownloadedBytes int64               `json:"downloadedBytes"`
+	ExpectedBytes   int64               `json:"expectedBytes"`
+	FileCount       int                 `json:"fileCount"`
+	Message         string              `json:"message,omitempty"`
+	CreatedAt       string              `json:"createdAt,omitempty"`
+	UpdatedAt       string              `json:"updatedAt,omitempty"`
+}
+
+type CreateModelFileRequest struct {
+	Source       string   `json:"source"`       // "modelscope" | "huggingface" | "stage" | "s3" | "local"
+	Repo         string   `json:"repo"`         // e.g. "Qwen/Qwen2.5-32B-Instruct" or "/mnt/nfs/models/qwen32"
+	URI          string   `json:"uri"`          // Optional explicit URI overriding source+repo
+	Revision     string   `json:"revision"`     // Optional git revision/branch
+	Nodes        []string `json:"nodes"`        // Target Kubernetes node names
+	Node         string   `json:"node"`         // Convenience single-node alias
+	TargetDir    string   `json:"targetDir"`    // Must be one of configured modelDirs (defaults to ModelDirs[0])
+	TargetSubdir string   `json:"targetSubdir"` // Relative directory inside TargetDir
+	SizeBytes    int64    `json:"sizeBytes"`
+}
+
+type BatchDeleteRequest struct {
+	Items      []DeleteTarget `json:"items"`
+	DeleteDisk bool           `json:"deleteDisk"`
+}
+
+type DeleteTarget struct {
+	Node string `json:"node"`
+	Key  string `json:"key"`
+}
+
+func New(cfg *config.Config, kubeClient kubernetes.Interface, dynClient dynamic.Interface, hub *HubClient, logger *slog.Logger) *Server {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	if hub == nil {
+		hub = NewHubClient()
+	}
+	s := &Server{
+		cfg:        cfg,
+		kubeClient: kubeClient,
+		dynClient:  dynClient,
+		hub:        hub,
+		logger:     logger,
+		mux:        http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.mux
+}
+
+func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	s.mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
+	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	s.mux.HandleFunc("GET /api/v1/model-files", s.handleListModelFiles)
+	s.mux.HandleFunc("POST /api/v1/model-files", s.handleCreateModelFile)
+	s.mux.HandleFunc("POST /api/v1/model-files/batch-delete", s.handleBatchDelete)
+	s.mux.HandleFunc("DELETE /api/v1/model-files/{node}/{key}", s.handleDeleteModelFile)
+	s.mux.HandleFunc("POST /api/v1/model-files/{node}/{key}/retry", s.handleRetryModelFile)
+	s.mux.HandleFunc("GET /api/v1/hub/search", s.handleHubSearch)
+	s.mux.HandleFunc("GET /api/v1/hub/readme", s.handleHubReadme)
+}
+
+func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"modelDirs":          s.cfg.ModelDirs,
+		"labelPrefix":        s.cfg.LabelPrefix,
+		"stagingDirName":     s.cfg.Downloader.StagingDirName,
+		"downloaderEnabled":  s.cfg.DownloaderEnabled(),
+		"defaultCatalogScheme": s.cfg.DefaultCatalogScheme,
+	})
+}
+
+func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	nodes, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("list nodes: %v", err))
+		return
+	}
+
+	nmByNode := s.listNodeModels(ctx)
+	out := make([]NodeSummary, 0, len(nodes.Items))
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		ns := NodeSummary{
+			Name:       n.Name,
+			Ready:      isNodeReady(n),
+			GPUProduct: detectGPUProduct(n.Labels),
+			GPUCount:   detectGPUCount(n.Status.Allocatable),
+			ModelDirs:  s.cfg.ModelDirs,
+		}
+		if nm, ok := nmByNode[n.Name]; ok {
+			ns.Disks = nm.Status.Disks
+			ns.ReadyCount = nm.Status.ReadyCount
+		}
+		out = append(out, ns)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	writeJSON(w, http.StatusOK, map[string]any{"items": out})
+}
+
+func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	nodeFilter := strings.TrimSpace(r.URL.Query().Get("node"))
+	queryFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+	stateFilter := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("state")))
+
+	nodes, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		writeError(w, http.StatusBadGateway, fmt.Sprintf("list nodes: %v", err))
+		return
+	}
+
+	nmByNode := s.listNodeModels(ctx)
+	msByKey := s.listModelSources(ctx)
+
+	items := make([]ModelFileItem, 0)
+	for i := range nodes.Items {
+		n := &nodes.Items[i]
+		if nodeFilter != "" && n.Name != nodeFilter {
+			continue
+		}
+
+		seenKeys := make(map[string]struct{})
+		if nm, ok := nmByNode[n.Name]; ok {
+			for _, entry := range nm.Status.Models {
+				seenKeys[entry.Key] = struct{}{}
+				srcDisplay, srcType := formatSource(entry.Source, msByKey[entry.Key])
+				item := ModelFileItem{
+					ID:              n.Name + "/" + entry.Key,
+					Key:             entry.Key,
+					Name:            firstNonEmpty(entry.Name, entry.RelPath, entry.Key),
+					Source:          srcDisplay,
+					SourceType:      srcType,
+					Node:            n.Name,
+					State:           entry.State,
+					RelPath:         firstNonEmpty(entry.RelPath, entry.Key),
+					RootDir:         firstNonEmpty(entry.RootDir, s.cfg.ModelDirs[0]),
+					FullPath:        firstNonEmpty(entry.FullPath, filepath.Join(firstNonEmpty(entry.RootDir, s.cfg.ModelDirs[0]), firstNonEmpty(entry.RelPath, entry.Key))),
+					Format:          entry.Format,
+					SizeBytes:       entry.SizeBytes,
+					DownloadedBytes: entry.DownloadedBytes,
+					ExpectedBytes:   entry.ExpectedBytes,
+					FileCount:       entry.FileCount,
+					Message:         entry.Message,
+				}
+				if entry.LastModified != nil {
+					item.CreatedAt = entry.LastModified.UTC().Format(time.RFC3339)
+				} else if entry.UpdatedAt != nil {
+					item.CreatedAt = entry.UpdatedAt.UTC().Format(time.RFC3339)
+				}
+				if entry.UpdatedAt != nil {
+					item.UpdatedAt = entry.UpdatedAt.UTC().Format(time.RFC3339)
+				}
+				items = append(items, item)
+			}
+		}
+
+		// Also surface any model.modelsphere.dev/* node labels not yet reflected in NodeModel CR.
+		for fullKey, val := range n.Labels {
+			mk, ok := labelkey.SplitFullKey(s.cfg.LabelPrefix, fullKey)
+			if !ok {
+				continue
+			}
+			if _, already := seenKeys[mk]; already {
+				continue
+			}
+			ms := msByKey[mk]
+			srcDisplay, srcType := formatSource("", ms)
+			rel := mk
+			rootDir := s.cfg.ModelDirs[0]
+			if ms != nil {
+				if ms.Spec.TargetSubdir != "" {
+					rel = ms.Spec.TargetSubdir
+				}
+				if ms.Spec.TargetDir != "" {
+					rootDir = ms.Spec.TargetDir
+				}
+			}
+			items = append(items, ModelFileItem{
+				ID:         n.Name + "/" + mk,
+				Key:        mk,
+				Name:       rel,
+				Source:     srcDisplay,
+				SourceType: srcType,
+				Node:       n.Name,
+				State:      v1alpha1.ModelState(val),
+				RelPath:    rel,
+				RootDir:    rootDir,
+				FullPath:   filepath.Join(rootDir, rel),
+			})
+		}
+	}
+
+	filtered := make([]ModelFileItem, 0, len(items))
+	for _, it := range items {
+		if stateFilter != "" && strings.ToLower(string(it.State)) != stateFilter {
+			continue
+		}
+		if queryFilter != "" {
+			hay := strings.ToLower(strings.Join([]string{it.Source, it.Node, it.RelPath, it.FullPath, it.Key, it.Name}, " "))
+			if !strings.Contains(hay, queryFilter) {
+				continue
+			}
+		}
+		filtered = append(filtered, it)
+	}
+
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].UpdatedAt != filtered[j].UpdatedAt {
+			return filtered[i].UpdatedAt > filtered[j].UpdatedAt
+		}
+		return filtered[i].ID < filtered[j].ID
+	})
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items": filtered,
+		"total": len(filtered),
+	})
+}
+
+func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	var req CreateModelFileRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+
+	targetNodes := req.Nodes
+	if req.Node != "" {
+		targetNodes = append(targetNodes, req.Node)
+	}
+	targetNodes = dedupeStrings(targetNodes)
+	if len(targetNodes) == 0 {
+		writeError(w, http.StatusBadRequest, "at least one target node is required")
+		return
+	}
+
+	targetDir := strings.TrimSpace(req.TargetDir)
+	if targetDir == "" {
+		targetDir = s.cfg.ModelDirs[0]
+	} else {
+		targetDir = filepath.Clean(targetDir)
+		if !s.cfg.IsConfiguredModelDir(targetDir) {
+			writeError(w, http.StatusBadRequest, fmt.Sprintf("targetDir %q must be one of configured modelDirs: %v", targetDir, s.cfg.ModelDirs))
+			return
+		}
+	}
+
+	uri, err := buildSourceURI(req.Source, req.Repo, req.URI)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	subdir := strings.TrimSpace(req.TargetSubdir)
+	if subdir == "" {
+		subdir = defaultSubdirFromURI(uri)
+	}
+	subdir = labelkey.CleanRelPath(subdir)
+	if subdir == "" || strings.HasPrefix(subdir, "..") || strings.Contains(subdir, "/../") || strings.HasPrefix(subdir, ".") {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid targetSubdir %q", req.TargetSubdir))
+		return
+	}
+
+	key := labelkey.Encode(subdir)
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "could not derive valid label key from targetSubdir")
+		return
+	}
+
+	// Upsert ModelSource CR so the node's model-store-agent knows where to fetch from.
+	if s.dynClient != nil {
+		if err := s.upsertModelSource(ctx, key, uri, req.Revision, targetDir, subdir, req.SizeBytes); err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("upsert ModelSource %q: %v", key, err))
+			return
+		}
+	}
+
+	// Trigger download on each target node by patching model.modelsphere.dev/<key>=pending.
+	fullLabelKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+	for _, nodeName := range targetNodes {
+		if err := s.patchNodeLabel(ctx, nodeName, fullLabelKey, string(v1alpha1.StatePending)); err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("label node %q: %v", nodeName, err))
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"key":          key,
+		"label":        fullLabelKey + "=" + string(v1alpha1.StatePending),
+		"uri":          uri,
+		"targetDir":    targetDir,
+		"targetSubdir": subdir,
+		"fullPath":     filepath.Join(targetDir, subdir),
+		"nodes":        targetNodes,
+	})
+}
+
+func (s *Server) handleDeleteModelFile(w http.ResponseWriter, r *http.Request) {
+	node := strings.TrimSpace(r.PathValue("node"))
+	key := strings.TrimSpace(r.PathValue("key"))
+	deleteDisk := strings.EqualFold(r.URL.Query().Get("deleteDisk"), "true")
+	if node == "" || key == "" {
+		writeError(w, http.StatusBadRequest, "node and key are required")
+		return
+	}
+	if err := s.applyDelete(r.Context(), node, key, deleteDisk); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "deleteDisk": deleteDisk})
+}
+
+func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
+	var req BatchDeleteRequest
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("invalid JSON body: %v", err))
+		return
+	}
+	if len(req.Items) == 0 {
+		writeError(w, http.StatusBadRequest, "no items selected")
+		return
+	}
+	for _, item := range req.Items {
+		if err := s.applyDelete(r.Context(), item.Node, item.Key, req.DeleteDisk); err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("delete %s/%s: %v", item.Node, item.Key, err))
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": len(req.Items), "deleteDisk": req.DeleteDisk})
+}
+
+func (s *Server) handleRetryModelFile(w http.ResponseWriter, r *http.Request) {
+	node := strings.TrimSpace(r.PathValue("node"))
+	key := strings.TrimSpace(r.PathValue("key"))
+	if node == "" || key == "" {
+		writeError(w, http.StatusBadRequest, "node and key are required")
+		return
+	}
+	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+	if err := s.patchNodeLabel(r.Context(), node, fullKey, string(v1alpha1.StatePending)); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "state": v1alpha1.StatePending})
+}
+
+func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
+	source := firstNonEmpty(r.URL.Query().Get("source"), "modelscope")
+	query := r.URL.Query().Get("q")
+	sortBy := firstNonEmpty(r.URL.Query().Get("sort"), "trending")
+	quant := r.URL.Query().Get("quant")
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	pageSize, _ := strconv.Atoi(r.URL.Query().Get("pageSize"))
+
+	res, err := s.hub.Search(r.Context(), source, query, sortBy, quant, page, pageSize)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleHubReadme(w http.ResponseWriter, r *http.Request) {
+	source := firstNonEmpty(r.URL.Query().Get("source"), "modelscope")
+	repo := r.URL.Query().Get("repo")
+	res, err := s.hub.FetchReadme(r.Context(), source, repo)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDisk bool) error {
+	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+	if deleteDisk {
+		return s.patchNodeLabel(ctx, nodeName, fullKey, string(v1alpha1.StateDeleting))
+	}
+	return s.removeNodeLabel(ctx, nodeName, fullKey)
+}
+
+func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targetDir, subdir string, sizeBytes int64) error {
+	crName := toCRName(key)
+	spec := map[string]any{
+		"labelKey":     key,
+		"uri":          uri,
+		"targetDir":    targetDir,
+		"targetSubdir": subdir,
+	}
+	if revision != "" {
+		spec["revision"] = revision
+	}
+	if sizeBytes > 0 {
+		spec["sizeBytes"] = sizeBytes
+	}
+
+	res := s.dynClient.Resource(v1alpha1.ModelSourceGVR)
+	existing, err := res.Get(ctx, crName, metav1.GetOptions{})
+	if err != nil {
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		u := &unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": v1alpha1.SchemeGroupVersion.String(),
+				"kind":       v1alpha1.ModelSourceGVK.Kind,
+				"metadata": map[string]any{
+					"name": crName,
+				},
+				"spec": spec,
+			},
+		}
+		_, createErr := res.Create(ctx, u, metav1.CreateOptions{})
+		return createErr
+	}
+
+	existing.Object["spec"] = spec
+	_, updErr := res.Update(ctx, existing, metav1.UpdateOptions{})
+	return updErr
+}
+
+func (s *Server) patchNodeLabel(ctx context.Context, nodeName, fullKey, value string) error {
+	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	type patchOp struct {
+		Op    string `json:"op"`
+		Path  string `json:"path"`
+		Value any    `json:"value,omitempty"`
+	}
+	var ops []patchOp
+	if node.Labels == nil {
+		ops = append(ops, patchOp{Op: "add", Path: "/metadata/labels", Value: map[string]string{}})
+	}
+	op := "add"
+	if _, exists := node.Labels[fullKey]; exists {
+		op = "replace"
+	}
+	ops = append(ops, patchOp{
+		Op:    op,
+		Path:  "/metadata/labels/" + escapeJSONPointer(fullKey),
+		Value: value,
+	})
+	payload, err := json.Marshal(ops)
+	if err != nil {
+		return err
+	}
+	_, err = s.kubeClient.CoreV1().Nodes().Patch(ctx, nodeName, types.JSONPatchType, payload, metav1.PatchOptions{})
+	return err
+}
+
+func (s *Server) removeNodeLabel(ctx context.Context, nodeName, fullKey string) error {
+	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	if _, exists := node.Labels[fullKey]; !exists {
+		return nil
+	}
+	payload, err := json.Marshal([]map[string]any{
+		{"op": "remove", "path": "/metadata/labels/" + escapeJSONPointer(fullKey)},
+	})
+	if err != nil {
+		return err
+	}
+	_, err = s.kubeClient.CoreV1().Nodes().Patch(ctx, nodeName, types.JSONPatchType, payload, metav1.PatchOptions{})
+	return err
+}
+
+func (s *Server) listNodeModels(ctx context.Context) map[string]*v1alpha1.NodeModel {
+	out := make(map[string]*v1alpha1.NodeModel)
+	if s.dynClient == nil {
+		return out
+	}
+	list, err := s.dynClient.Resource(v1alpha1.NodeModelGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return out
+	}
+	for i := range list.Items {
+		nm, decErr := v1alpha1.NodeModelFromUnstructured(&list.Items[i])
+		if decErr == nil {
+			out[nm.Name] = nm
+		}
+	}
+	return out
+}
+
+func (s *Server) listModelSources(ctx context.Context) map[string]*v1alpha1.ModelSource {
+	out := make(map[string]*v1alpha1.ModelSource)
+	if s.dynClient == nil {
+		return out
+	}
+	list, err := s.dynClient.Resource(v1alpha1.ModelSourceGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return out
+	}
+	for i := range list.Items {
+		ms, decErr := v1alpha1.ModelSourceFromUnstructured(&list.Items[i])
+		if decErr != nil {
+			continue
+		}
+		k := ms.Spec.LabelKey
+		if k == "" {
+			k = labelkey.Encode(firstNonEmpty(ms.Spec.TargetSubdir, ms.Name))
+		}
+		out[k] = ms
+	}
+	return out
+}
+
+func buildSourceURI(source, repo, rawURI string) (string, error) {
+	if strings.TrimSpace(rawURI) != "" {
+		return strings.TrimSpace(rawURI), nil
+	}
+	repo = strings.TrimSpace(repo)
+	if repo == "" {
+		return "", fmt.Errorf("repo or uri is required")
+	}
+	switch strings.ToLower(strings.TrimSpace(source)) {
+	case "modelscope", "ms":
+		return "ms://" + strings.TrimPrefix(repo, "/"), nil
+	case "huggingface", "hf":
+		return "hf://" + strings.TrimPrefix(repo, "/"), nil
+	case "stage":
+		if !strings.HasPrefix(repo, "/") {
+			return "", fmt.Errorf("stage source path %q must be an absolute path", repo)
+		}
+		return "stage://" + repo, nil
+	case "s3":
+		return "s3://" + strings.TrimPrefix(repo, "s3://"), nil
+	default:
+		return "", fmt.Errorf("unsupported source %q (supported: modelscope, huggingface, stage, s3)", source)
+	}
+}
+
+func defaultSubdirFromURI(uri string) string {
+	trimmed := uri
+	for _, pref := range []string{"ms://", "hf://", "stage://", "s3://"} {
+		trimmed = strings.TrimPrefix(trimmed, pref)
+	}
+	trimmed = strings.TrimRight(trimmed, "/")
+	return path.Base(trimmed)
+}
+
+func formatSource(raw string, ms *v1alpha1.ModelSource) (display string, sourceType string) {
+	uri := strings.TrimSpace(raw)
+	if (uri == "" || uri == "local") && ms != nil && ms.Spec.URI != "" {
+		uri = ms.Spec.URI
+	}
+	switch {
+	case strings.HasPrefix(uri, "ms://"):
+		return "ModelScope/" + strings.TrimPrefix(uri, "ms://"), "modelscope"
+	case strings.HasPrefix(uri, "hf://"):
+		return "HuggingFace/" + strings.TrimPrefix(uri, "hf://"), "huggingface"
+	case strings.HasPrefix(uri, "stage://"):
+		return "Stage/" + strings.TrimPrefix(uri, "stage://"), "stage"
+	case strings.HasPrefix(uri, "s3://"):
+		return "S3/" + strings.TrimPrefix(uri, "s3://"), "s3"
+	case uri == "" || uri == "local":
+		return "Local", "local"
+	default:
+		return uri, "other"
+	}
+}
+
+func isNodeReady(n *corev1.Node) bool {
+	for _, c := range n.Status.Conditions {
+		if c.Type == corev1.NodeReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func detectGPUProduct(labels map[string]string) string {
+	for _, k := range []string{
+		"nvidia.com/gpu.product",
+		"accelerator/huawei-ascend910",
+		"volcano.sh/npu-name",
+		"amd.com/gpu.device-id",
+		"cambricon.com/mlu.product",
+	} {
+		if v := labels[k]; v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func detectGPUCount(alloc corev1.ResourceList) string {
+	for _, res := range []corev1.ResourceName{
+		"nvidia.com/gpu",
+		"huawei.com/Ascend910",
+		"volcano.sh/Ascend910B4-1",
+		"amd.com/gpu",
+	} {
+		if q, ok := alloc[res]; ok && !q.IsZero() {
+			return q.String()
+		}
+	}
+	return ""
+}
+
+func toCRName(key string) string {
+	// Kubernetes metadata.name must be lowercase DNS-1123 subdomain.
+	s := strings.ToLower(key)
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	out := strings.Trim(b.String(), "-.")
+	if len(out) > 63 {
+		out = strings.Trim(out[:63], "-.")
+	}
+	if out == "" {
+		return "model"
+	}
+	return out
+}
+
+func dedupeStrings(in []string) []string {
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		if _, ok := seen[s]; ok {
+			continue
+		}
+		seen[s] = struct{}{}
+		out = append(out, s)
+	}
+	return out
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func escapeJSONPointer(s string) string {
+	s = strings.ReplaceAll(s, "~", "~0")
+	s = strings.ReplaceAll(s, "/", "~1")
+	return s
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeError(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
