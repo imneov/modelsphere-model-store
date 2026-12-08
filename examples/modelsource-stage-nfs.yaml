@@ -1,0 +1,9 @@
+apiVersion: model.modelsphere.dev/v1alpha1
+kind: ModelSource
+metadata:
+  name: ds-flash
+spec:
+  # Stage weights from shared storage (NFS/Lustre) onto node-local NVMe under <modelDir>/ds-flash
+  uri: stage:///mnt/nfs/models/ds-flash
+  targetDir: /data/model
+  targetSubdir: ds-flash

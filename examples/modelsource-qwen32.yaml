@@ -1,0 +1,13 @@
+apiVersion: model.modelsphere.dev/v1alpha1
+kind: ModelSource
+metadata:
+  name: qwen32
+spec:
+  uri: ms://Qwen/Qwen2.5-32B-Instruct
+  targetSubdir: qwen32
+  sizeBytes: 65000000000
+  # Optional token Secret for gated/private repositories:
+  # authSecretRef:
+  #   name: modelscope-token
+  #   namespace: modelsphere-system
+  #   tokenKey: token

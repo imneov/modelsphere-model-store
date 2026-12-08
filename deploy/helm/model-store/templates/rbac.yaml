@@ -1,0 +1,37 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "model-store.fullname" . }}
+  labels:
+    {{- include "model-store.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "watch", "patch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["nodemodels"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["nodemodels/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["modelsources"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "model-store.fullname" . }}
+  labels:
+    {{- include "model-store.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "model-store.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "model-store.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

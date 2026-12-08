@@ -1,0 +1,63 @@
+image:
+  repository: ghcr.io/modelsphere/model-store-agent
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+serviceAccount:
+  create: true
+  name: ""
+
+# Schedule onto GPU nodes by default; customize for your cluster.
+nodeSelector: {}
+tolerations:
+  - operator: Exists
+affinity: {}
+
+healthPort: 8081
+logLevel: info
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 128Mi
+  limits:
+    cpu: 1000m
+    memory: 1Gi
+
+# Optional extra volumes (e.g. NFS shared storage for stage:// downloads)
+extraVolumes: []
+extraVolumeMounts: []
+
+config:
+  # Host directories containing local model weights (mounted read-write at the
+  # exact same paths inside the DaemonSet so .staging stays on the model disk).
+  modelDirs:
+    - /data/model
+  labelPrefix: model.modelsphere.dev
+  scanInterval: 60s
+  debounceInterval: 3s
+  maxDepth: 2
+  defaultCatalogScheme: ms
+  catalogs:
+    - name: public
+      url: https://modelsphere.github.io/model-catalog/
+  completeness:
+    ignoreTempSuffixes:
+      - .part
+      - .tmp
+      - .downloading
+      - .aria2
+      - .incomplete
+    requireStableWindow: 5s
+    readyMarkerFile: .model-ready
+    reportEmptyDirs: false
+  downloader:
+    enabled: true
+    maxConcurrent: 1
+    stagingDirName: .staging
+    minFreeBytes: 10737418240
+    progressInterval: 5s
+    timeout: 12h
+  sources: []

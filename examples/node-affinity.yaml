@@ -1,0 +1,11 @@
+# Example Pod / Deployment affinity matching a node where model-store reports
+# model.modelsphere.dev/qwen32=ready (the same rule swiss injects at deploy time).
+affinity:
+  nodeAffinity:
+    requiredDuringSchedulingIgnoredDuringExecution:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: model.modelsphere.dev/qwen32
+              operator: In
+              values:
+                - ready

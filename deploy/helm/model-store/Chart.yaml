@@ -1,0 +1,6 @@
+apiVersion: v2
+name: model-store
+description: Node-level model weight discovery, labeling, and label-triggered download agent for ModelSphere
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

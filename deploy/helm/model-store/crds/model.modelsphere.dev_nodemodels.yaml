@@ -1,0 +1,123 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: nodemodels.model.modelsphere.dev
+spec:
+  group: model.modelsphere.dev
+  names:
+    kind: NodeModel
+    listKind: NodeModelList
+    plural: nodemodels
+    singular: nodemodel
+    shortNames:
+      - nm
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Node
+          type: string
+          jsonPath: .status.nodeName
+        - name: Ready
+          type: integer
+          jsonPath: .status.readyCount
+        - name: Downloading
+          type: integer
+          jsonPath: .status.downloadingCount
+        - name: Total
+          type: integer
+          jsonPath: .status.totalCount
+        - name: LastSync
+          type: date
+          jsonPath: .status.lastSyncTime
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: NodeModel is a per-node observed projection of local model weight directories and active downloads. Owned by the corresponding Node so Kubernetes GC deletes it when the Node is removed.
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            status:
+              type: object
+              properties:
+                nodeName:
+                  type: string
+                lastSyncTime:
+                  type: string
+                  format: date-time
+                totalCount:
+                  type: integer
+                readyCount:
+                  type: integer
+                downloadingCount:
+                  type: integer
+                disks:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      path:
+                        type: string
+                      totalBytes:
+                        type: integer
+                        format: int64
+                      availableBytes:
+                        type: integer
+                        format: int64
+                models:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      key:
+                        type: string
+                      name:
+                        type: string
+                      relPath:
+                        type: string
+                      rootDir:
+                        type: string
+                      fullPath:
+                        type: string
+                      state:
+                        type: string
+                        enum:
+                          - pending
+                          - downloading
+                          - ready
+                          - incomplete
+                          - failed
+                          - deleting
+                      source:
+                        type: string
+                      revision:
+                        type: string
+                      format:
+                        type: string
+                      sizeBytes:
+                        type: integer
+                        format: int64
+                      downloadedBytes:
+                        type: integer
+                        format: int64
+                      expectedBytes:
+                        type: integer
+                        format: int64
+                      fileCount:
+                        type: integer
+                      message:
+                        type: string
+                      lastModified:
+                        type: string
+                        format: date-time
+                      updatedAt:
+                        type: string
+                        format: date-time

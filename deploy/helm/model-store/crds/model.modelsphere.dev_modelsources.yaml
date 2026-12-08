@@ -1,0 +1,83 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: modelsources.model.modelsphere.dev
+spec:
+  group: model.modelsphere.dev
+  names:
+    kind: ModelSource
+    listKind: ModelSourceList
+    plural: modelsources
+    singular: modelsource
+    shortNames:
+      - ms
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      additionalPrinterColumns:
+        - name: Key
+          type: string
+          jsonPath: .spec.labelKey
+        - name: URI
+          type: string
+          jsonPath: .spec.uri
+        - name: TargetSubdir
+          type: string
+          jsonPath: .spec.targetSubdir
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: ModelSource defines how a model key maps to a remote or shared-storage source URI for label-triggered node downloads. Decoupled from node lifecycle.
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required:
+                - uri
+              properties:
+                labelKey:
+                  type: string
+                  description: Optional explicit label key (without prefix). Defaults to labelkey.Encode(targetSubdir or metadata.name).
+                uri:
+                  type: string
+                  description: Source URI, e.g. ms://Qwen/Qwen2.5-32B-Instruct, hf://Qwen/Qwen2.5-32B-Instruct, stage:///mnt/nfs/models/qwen32, s3://bucket/prefix.
+                revision:
+                  type: string
+                  description: Optional branch/tag/commit revision.
+                targetDir:
+                  type: string
+                  description: Optional target root modelDir (must be one of the agent's configured modelDirs). Defaults to the first configured modelDir.
+                targetSubdir:
+                  type: string
+                  description: Relative directory under targetDir where weights are placed. Defaults to metadata.name.
+                sizeBytes:
+                  type: integer
+                  format: int64
+                  description: Optional expected model size in bytes for disk preflight checks and progress reporting.
+                authSecretRef:
+                  type: object
+                  properties:
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    tokenKey:
+                      type: string
+                allowPatterns:
+                  type: array
+                  items:
+                    type: string
+                ignorePatterns:
+                  type: array
+                  items:
+                    type: string
