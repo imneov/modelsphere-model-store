@@ -89,7 +89,7 @@ func (s *Scanner) scanDir(rootDir, currentDir string, depth int, ignoreSet map[s
 	}
 
 	for _, entry := range entries {
-		if !entry.IsDir() {
+		if !scanDirectoryEntry(rootDir, currentDir, entry) {
 			continue
 		}
 		name := entry.Name()
@@ -108,7 +108,7 @@ func (s *Scanner) scanDir(rootDir, currentDir string, depth int, ignoreSet map[s
 		if !hasIndicator && depth < s.cfg.MaxDepth {
 			if subEntries, subErr := os.ReadDir(fullPath); subErr == nil {
 				for _, se := range subEntries {
-					if se.IsDir() && !s.shouldIgnoreDir(se.Name(), ignoreSet) {
+					if !s.shouldIgnoreDir(se.Name(), ignoreSet) && scanDirectoryEntry(rootDir, fullPath, se) {
 						hasSubdir = true
 						break
 					}
@@ -162,6 +162,44 @@ func (s *Scanner) scanDir(rootDir, currentDir string, depth int, ignoreSet map[s
 		}
 		out[key] = dm
 	}
+}
+
+// scanDirectoryEntry accepts directory aliases within the root, but never an
+// alias back to an ancestor. Track ancestors per path so org aliases remain visible.
+func scanDirectoryEntry(rootDir, parent string, entry os.DirEntry) bool {
+	if entry.IsDir() {
+		return true
+	}
+	if entry.Type()&os.ModeSymlink == 0 {
+		return false
+	}
+	path := filepath.Join(parent, entry.Name())
+	info, err := os.Stat(path)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(rootDir)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(root, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	for ancestor := filepath.Clean(parent); ; ancestor = filepath.Dir(ancestor) {
+		resolved, err := filepath.EvalSymlinks(ancestor)
+		if err != nil || resolved == target {
+			return false
+		}
+		if ancestor == filepath.Clean(rootDir) || ancestor == filepath.Dir(ancestor) {
+			break
+		}
+	}
+	return true
 }
 
 func (s *Scanner) ignoreDirSet() map[string]struct{} {

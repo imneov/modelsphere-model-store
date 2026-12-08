@@ -35,6 +35,12 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		now = time.Now()
 	}
 
+	resolvedDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return CompletenessResult{State: v1alpha1.StateIncomplete, Message: fmt.Sprintf("resolve directory failed: %v", err)}
+	}
+	dir = resolvedDir
+
 	var (
 		totalSize    int64
 		fileCount    int
@@ -47,6 +53,8 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		hasReadyMark bool
 		hasStIndex   bool
 		hasPtIndex   bool
+		hasPipeline  bool
+		hasWeight    bool
 		hasPtBin     bool
 	)
 
@@ -69,6 +77,8 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 			hasReadyMark = true
 		}
 		switch name {
+		case "model_index.json":
+			hasPipeline = true
 		case "config.json":
 			hasConfig = true
 		case "model.safetensors.index.json":
@@ -98,11 +108,20 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 			return nil
 		}
 		if d.IsDir() {
+			if p != dir && strings.HasPrefix(d.Name(), ".") {
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
 			return nil
+		}
+		if info.Mode().IsRegular() && info.Size() > 0 {
+			switch strings.ToLower(filepath.Ext(d.Name())) {
+			case ".safetensors", ".bin", ".gguf", ".pt", ".pth":
+				hasWeight = true
+			}
 		}
 		fileCount++
 		totalSize += info.Size()
@@ -150,6 +169,71 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		sort.Strings(recentFiles)
 		res.State = v1alpha1.StateIncomplete
 		res.Message = fmt.Sprintf("files modified within stability window (%s): %s", cfg.RequireStableWindow.Duration, recentFiles[0])
+		return res
+	}
+
+	// Diffusers pipeline components are relative to the pipeline root.
+	if hasPipeline {
+		res.State = v1alpha1.StateIncomplete
+		res.Format = "diffusers"
+		raw, err := os.ReadFile(filepath.Join(dir, "model_index.json"))
+		if err != nil {
+			res.Message = fmt.Sprintf("read model_index.json: %v", err)
+			return res
+		}
+		var components map[string]any
+		if err := json.Unmarshal(raw, &components); err != nil || components == nil {
+			res.Message = "model_index.json must contain a JSON object"
+			return res
+		}
+		for key, value := range components {
+			if strings.HasPrefix(key, "_") {
+				continue
+			}
+			subfolder := key
+			if entry, ok := value.([]any); ok && len(entry) > 2 {
+				if options, ok := entry[2].(map[string]any); ok {
+					if name, ok := options["subfolder"].(string); ok && name != "" {
+						subfolder = name
+					}
+				}
+			}
+			componentDir := filepath.Join(dir, subfolder)
+			rel, err := filepath.Rel(dir, componentDir)
+			if err != nil || filepath.IsAbs(subfolder) || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				res.Message = fmt.Sprintf("component %q references path outside model dir: %q", key, subfolder)
+				return res
+			}
+			componentDir, err = filepath.EvalSymlinks(componentDir)
+			if err != nil {
+				res.Message = fmt.Sprintf("component %q directory unavailable: %v", key, err)
+				return res
+			}
+			rel, err = filepath.Rel(dir, componentDir)
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				res.Message = fmt.Sprintf("component %q resolves outside model dir", key)
+				return res
+			}
+			entries, err := os.ReadDir(componentDir)
+			if err != nil || len(entries) == 0 {
+				res.Message = fmt.Sprintf("component %q directory is missing, unreadable or empty", key)
+				return res
+			}
+			for _, entry := range entries {
+				if entry.Name() == "model.safetensors.index.json" || entry.Name() == "pytorch_model.bin.index.json" {
+					if err := verifyWeightIndex(componentDir, entry.Name()); err != nil {
+						res.Message = fmt.Sprintf("component %q: %v", key, err)
+						return res
+					}
+				}
+			}
+		}
+		if !hasWeight {
+			res.Message = "no non-empty regular weight file found in Diffusers pipeline"
+			return res
+		}
+		res.State = v1alpha1.StateReady
+		res.Message = "all Diffusers components and weight shards verified"
 		return res
 	}
 
@@ -202,6 +286,14 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		}
 		res.State = v1alpha1.StateReady
 		res.Message = "all pytorch shards verified"
+		return res
+	}
+
+	// Standalone checkpoints (for example LoRA) do not require config.json.
+	if !hasConfig && len(safetensors) > 0 {
+		res.State = v1alpha1.StateReady
+		res.Format = "safetensors"
+		res.Message = fmt.Sprintf("%d standalone safetensors file(s) present", len(safetensors))
 		return res
 	}
 
@@ -294,6 +386,7 @@ func looksLikeModelDir(dir string, cfg config.CompletenessConfig) (hasIndicator 
 			return true, true
 		}
 		if name == "config.json" ||
+			name == "model_index.json" ||
 			name == "model.safetensors.index.json" ||
 			name == "pytorch_model.bin.index.json" ||
 			name == "pytorch_model.bin" ||

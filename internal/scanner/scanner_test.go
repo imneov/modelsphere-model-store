@@ -94,3 +94,45 @@ func TestScannerCompletenessAndStagingIgnored(t *testing.T) {
 		t.Fatalf(".staging directory should have been ignored")
 	}
 }
+
+func TestScannerDiffusersAndDirectoryAliases(t *testing.T) {
+	root := t.TempDir()
+	writeDiffusersFixture(t, filepath.Join(root, "MiniMax-H3"))
+	writeFileWithAge(t, filepath.Join(root, "lora", "turbo.safetensors"), []byte("weights"), time.Minute)
+	if err := os.Mkdir(filepath.Join(root, "MiniMaxAI"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"MiniMaxAI/MiniMax-H3": "../MiniMax-H3",
+		"org-alias":            "MiniMaxAI",
+		"MiniMaxAI/cycle":      "..",
+		"outside":              t.TempDir(),
+		"broken":               "missing",
+		"self":                 "self",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := config.Default()
+	cfg.ModelDirs = []string{root}
+	cfg.MaxDepth = 10
+	snap := New(cfg, nil).Scan()
+	if len(snap.Models) != 4 {
+		t.Fatalf("expected only pipeline roots, aliases and checkpoint; got %+v", snap.Models)
+	}
+	for _, name := range []string{"MiniMax-H3", "MiniMaxAI/MiniMax-H3", "org-alias/MiniMax-H3", "lora"} {
+		model, ok := snap.Models[labelkey.Encode(name)]
+		if !ok || model.State != v1alpha1.StateReady || model.FileCount == 0 {
+			t.Fatalf("missing or incomplete model %q: %+v", name, model)
+		}
+		if name != "lora" && model.Format != "diffusers" {
+			t.Fatalf("pipeline %q: %+v", name, model)
+		}
+	}
+	direct := snap.Models[labelkey.Encode("MiniMax-H3")]
+	alias := snap.Models[labelkey.Encode("MiniMaxAI/MiniMax-H3")]
+	if direct.SizeBytes != alias.SizeBytes || direct.FileCount != alias.FileCount || !direct.LastModified.Equal(alias.LastModified) {
+		t.Fatalf("alias metadata differs: direct=%+v alias=%+v", direct, alias)
+	}
+}
