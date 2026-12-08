@@ -170,8 +170,8 @@ export function createApi(transport: Transport, base = API_BASE): ModelStoreApi 
       );
     },
     batchDelete: async (items, deleteDisk) => {
-      await jsonFetch("/model-files/batch-delete", {
-        method: "POST",
+      await jsonFetch("/model-files", {
+        method: "DELETE",
         body: JSON.stringify({ items, deleteDisk }),
       });
     },

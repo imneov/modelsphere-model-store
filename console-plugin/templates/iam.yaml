@@ -17,7 +17,7 @@ spec:
   rules:
     - apiGroups: [iam.theriseunion.io]
       resources: [backends]
-      resourceNames: [model-store]
+      resourceNames: [model-files]
       verbs: {{ $role.verbs | toJson }}
 {{- end }}
 {{- end }}

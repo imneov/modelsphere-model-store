@@ -121,10 +121,22 @@ export function AddModelFileModal({
     if (open) {
       setSource(initialSource);
       setSubmitError("");
-      if (!selectedNode && nodes[0]?.name) setSelectedNode(nodes[0].name);
-      if (!targetDir && storeConfig.modelDirs[0]) setTargetDir(storeConfig.modelDirs[0]);
     }
-  }, [open, initialSource, nodes, storeConfig.modelDirs]);
+  }, [open, initialSource]);
+
+  useEffect(() => {
+    setSelectedNode((current) =>
+      nodes.some((node) => node.name === current) ? current : (nodes[0]?.name ?? ""),
+    );
+  }, [nodes]);
+
+  useEffect(() => {
+    if (storeConfig.modelDirs.length > 0) {
+      setTargetDir((current) =>
+        storeConfig.modelDirs.includes(current) ? current : storeConfig.modelDirs[0],
+      );
+    }
+  }, [storeConfig.modelDirs]);
 
   // Press "/" to focus the search box (matches GPUStack shortcut hint).
   useEffect(() => {
