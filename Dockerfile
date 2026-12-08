@@ -2,6 +2,9 @@
 
 FROM golang:1.26-bookworm AS builder
 WORKDIR /src
+ARG GOPROXY=https://goproxy.cn,direct
+ARG GOSUMDB=sum.golang.google.cn
+ENV GOPROXY=${GOPROXY} GOSUMDB=${GOSUMDB}
 
 COPY go.mod go.sum ./
 RUN go mod download

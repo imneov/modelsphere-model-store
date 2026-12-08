@@ -1,0 +1,7 @@
+.git
+bin
+console-plugin/node_modules
+console-plugin/dist
+console-plugin/preview
+*.test
+*.out
