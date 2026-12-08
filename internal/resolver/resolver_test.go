@@ -2,6 +2,7 @@ package resolver
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -16,6 +17,7 @@ import (
 
 	"github.com/modelsphere/model-store/api/v1alpha1"
 	"github.com/modelsphere/model-store/internal/config"
+	"github.com/modelsphere/model-store/pkg/labelkey"
 )
 
 func TestChainResolverPriorityAndValidation(t *testing.T) {
@@ -123,5 +125,37 @@ func TestChainResolverPriorityAndValidation(t *testing.T) {
 	// 4. Rejects targetDir not in configured modelDirs
 	if _, err := r.Resolve(ctx, "bad-target"); err == nil {
 		t.Fatalf("expected error when targetDir is outside configured modelDirs")
+	}
+}
+
+func TestTargetSubdirScannerVisibility(t *testing.T) {
+	for _, tc := range []struct {
+		path  string
+		depth int
+		valid bool
+	}{
+		{"org/model", 2, true},
+		{"org/model", 1, false},
+		{"org/team/model", 2, false},
+		{"org/team/model", 3, true},
+		{"org/.hidden", 2, false},
+		{"org/.hidden/model", 3, false},
+		{"org/lost+found", 2, false},
+		{"lost+found/model", 2, false},
+		{"org/./model", 3, false},
+		{"org/../model", 3, false},
+		{"org/model.v1", 2, true},
+	} {
+		t.Run(fmt.Sprintf("%s-depth%d", tc.path, tc.depth), func(t *testing.T) {
+			cfg := config.Default()
+			cfg.MaxDepth = tc.depth
+			key := labelkey.Encode(tc.path)
+			cfg.Sources = []config.StaticSource{{Key: key, URI: "hf://org/model", TargetSubdir: tc.path}}
+			r := NewChainResolver(cfg, nil, nil, "")
+			_, err := r.Resolve(context.Background(), key)
+			if (err == nil) != tc.valid {
+				t.Fatalf("Resolve(%q) error=%v, valid=%v", tc.path, err, tc.valid)
+			}
+		})
 	}
 }

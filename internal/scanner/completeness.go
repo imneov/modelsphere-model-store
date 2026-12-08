@@ -76,17 +76,17 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		case "pytorch_model.bin.index.json":
 			hasPtIndex = true
 		case "pytorch_model.bin":
-			if info, infoErr := entry.Info(); infoErr == nil && info.Size() > 0 {
+			if info, infoErr := os.Stat(filepath.Join(dir, name)); infoErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 				hasPtBin = true
 			}
 		}
 		if strings.HasSuffix(lower, ".safetensors") {
-			if info, infoErr := entry.Info(); infoErr == nil && info.Size() > 0 {
+			if info, infoErr := os.Stat(filepath.Join(dir, name)); infoErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 				safetensors = append(safetensors, name)
 			}
 		}
 		if strings.HasSuffix(lower, ".gguf") {
-			if info, infoErr := entry.Info(); infoErr == nil && info.Size() > 0 {
+			if info, infoErr := os.Stat(filepath.Join(dir, name)); infoErr == nil && info.Mode().IsRegular() && info.Size() > 0 {
 				ggufs = append(ggufs, name)
 			}
 		}

@@ -56,7 +56,11 @@ func MergeState(
 
 		var entry v1alpha1.NodeModelEntry
 		switch {
-		// Disk ready always wins (e.g. promotion just finished).
+		// Failed deletion keeps its intent and error visible even if weights remain.
+		case hasDisk && dm.State == v1alpha1.StateDeleting:
+			entry = entryFromDisk(dm, now)
+
+		// Disk ready wins over download state (e.g. promotion just finished).
 		case hasDisk && dm.State == v1alpha1.StateReady:
 			entry = entryFromDisk(dm, now)
 			if hasJob && job.SourceURI != "" {

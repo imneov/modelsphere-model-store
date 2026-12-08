@@ -2,6 +2,7 @@ package apiserver
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -19,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
@@ -124,7 +126,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/model-files", s.handleListModelFiles)
 	s.mux.HandleFunc("POST /api/v1/model-files", s.handleCreateModelFile)
-	s.mux.HandleFunc("POST /api/v1/model-files/batch-delete", s.handleBatchDelete)
+	s.mux.HandleFunc("DELETE /api/v1/model-files", s.handleBatchDelete)
 	s.mux.HandleFunc("DELETE /api/v1/model-files/{node}/{key}", s.handleDeleteModelFile)
 	s.mux.HandleFunc("POST /api/v1/model-files/{node}/{key}/retry", s.handleRetryModelFile)
 	s.mux.HandleFunc("GET /api/v1/hub/search", s.handleHubSearch)
@@ -133,10 +135,10 @@ func (s *Server) registerRoutes() {
 
 func (s *Server) handleGetConfig(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"modelDirs":          s.cfg.ModelDirs,
-		"labelPrefix":        s.cfg.LabelPrefix,
-		"stagingDirName":     s.cfg.Downloader.StagingDirName,
-		"downloaderEnabled":  s.cfg.DownloaderEnabled(),
+		"modelDirs":            s.cfg.ModelDirs,
+		"labelPrefix":          s.cfg.LabelPrefix,
+		"stagingDirName":       s.cfg.Downloader.StagingDirName,
+		"downloaderEnabled":    s.cfg.DownloaderEnabled(),
 		"defaultCatalogScheme": s.cfg.DefaultCatalogScheme,
 	})
 }
@@ -474,6 +476,25 @@ func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targ
 		if !apierrors.IsNotFound(err) {
 			return err
 		}
+		// Older servers normalized keys without a hash. Reuse that resource
+		// only when it belongs to this key, avoiding duplicate source entries.
+		if legacyName := legacyCRName(key); legacyName != crName {
+			legacy, legacyErr := res.Get(ctx, legacyName, metav1.GetOptions{})
+			if legacyErr != nil && !apierrors.IsNotFound(legacyErr) {
+				return legacyErr
+			}
+			if legacyErr == nil {
+				legacyKey, _, readErr := unstructured.NestedString(legacy.Object, "spec", "labelKey")
+				if readErr != nil {
+					return fmt.Errorf("read legacy ModelSource labelKey: %w", readErr)
+				}
+				if legacyKey == key {
+					existing = legacy
+				}
+			}
+		}
+	}
+	if existing == nil {
 		u := &unstructured.Unstructured{
 			Object: map[string]any{
 				"apiVersion": v1alpha1.SchemeGroupVersion.String(),
@@ -488,6 +509,22 @@ func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targ
 		return createErr
 	}
 
+	existingKey, _, err := unstructured.NestedString(existing.Object, "spec", "labelKey")
+	if err != nil {
+		return fmt.Errorf("read existing ModelSource labelKey: %w", err)
+	}
+	if existingKey != key {
+		return fmt.Errorf("ModelSource %q has labelKey %q, expected %q", existing.GetName(), existingKey, key)
+	}
+	for _, field := range []string{"authSecretRef", "allowPatterns", "ignorePatterns"} {
+		value, found, err := unstructured.NestedFieldCopy(existing.Object, "spec", field)
+		if err != nil {
+			return fmt.Errorf("read existing ModelSource %s: %w", field, err)
+		}
+		if found {
+			spec[field] = value
+		}
+	}
 	existing.Object["spec"] = spec
 	_, updErr := res.Update(ctx, existing, metav1.UpdateOptions{})
 	return updErr
@@ -677,7 +714,27 @@ func detectGPUCount(alloc corev1.ResourceList) string {
 }
 
 func toCRName(key string) string {
-	// Kubernetes metadata.name must be lowercase DNS-1123 subdomain.
+	if len(key) <= 63 && len(validation.IsDNS1123Subdomain(key)) == 0 {
+		return key
+	}
+	// Changed or truncated keys need a suffix so normalization cannot alias
+	// distinct label keys such as Qwen, qwen and qwen_32b, qwen-32b.
+	parts := strings.FieldsFunc(strings.ToLower(key), func(c rune) bool {
+		return !(c >= 'a' && c <= 'z') && !(c >= '0' && c <= '9')
+	})
+	out := strings.Join(parts, "-")
+	if len(out) > 54 {
+		out = strings.TrimRight(out[:54], "-")
+	}
+	if out == "" {
+		out = "model"
+	}
+	digest := sha256.Sum256([]byte(key))
+	return fmt.Sprintf("%s-%x", out, digest[:4])
+}
+
+// legacyCRName reproduces names written before collision-resistant naming.
+func legacyCRName(key string) string {
 	s := strings.ToLower(key)
 	var b strings.Builder
 	for i := 0; i < len(s); i++ {

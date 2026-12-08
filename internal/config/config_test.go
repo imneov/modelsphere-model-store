@@ -44,3 +44,31 @@ labelPrefix: modelsphere.dev/model
 		t.Fatalf("expected error for labelPrefix containing slash")
 	}
 }
+
+func TestParseZeroDisableableDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+		stable     time.Duration
+		free       int64
+	}{
+		{"empty", "", 5 * time.Second, 10 << 30},
+		{"omitted sections", "modelDir: /custom/models", 5 * time.Second, 10 << 30},
+		{"other nested settings", "completeness:\n  readyMarkerFile: ready\ndownloader:\n  maxConcurrent: 2", 5 * time.Second, 10 << 30},
+		{"explicit zero", "completeness:\n  requireStableWindow: 0\ndownloader:\n  minFreeBytes: 0", 0, 0},
+		{"explicit values", "completeness:\n  requireStableWindow: 12s\ndownloader:\n  minFreeBytes: 123", 12 * time.Second, 123},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := Parse([]byte(tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.ApplyDefaults() // Reapplying defaults must not erase explicit zero.
+			if cfg.Completeness.RequireStableWindow.Duration != tc.stable || cfg.Downloader.MinFreeBytes != tc.free {
+				t.Fatalf("stable=%v free=%d, want %v and %d", cfg.Completeness.RequireStableWindow.Duration, cfg.Downloader.MinFreeBytes, tc.stable, tc.free)
+			}
+			if tc.name == "omitted sections" && (len(cfg.ModelDirs) != 1 || cfg.ModelDirs[0] != "/custom/models") {
+				t.Fatalf("unexpected roots: %v", cfg.ModelDirs)
+			}
+		})
+	}
+}

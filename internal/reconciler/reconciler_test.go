@@ -64,8 +64,9 @@ func TestReconcilerEndToEndPhase1AndPhase2(t *testing.T) {
 
 	node := &corev1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name: "gpu-node-01",
-			UID:  types.UID("node-uid-12345"),
+			ResourceVersion: "1",
+			Name:            "gpu-node-01",
+			UID:             types.UID("node-uid-12345"),
 			Labels: map[string]string{
 				"nvidia.com/gpu.product":         "NVIDIA-H100-80GB-HBM3",
 				"model.modelsphere.dev/stale-m1": "ready", // Should be removed because not on disk

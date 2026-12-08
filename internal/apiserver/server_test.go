@@ -2,9 +2,13 @@ package apiserver
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -12,6 +16,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	kubefake "k8s.io/client-go/kubernetes/fake"
 
@@ -137,5 +142,241 @@ func TestAPIServerCRUDAndNodeLabeling(t *testing.T) {
 	updatedNode, _ = kubeClient.CoreV1().Nodes().Get(t.Context(), "rg-member", metav1.GetOptions{})
 	if updatedNode.Labels["model.modelsphere.dev/xing4.1-preview"] != "deleting" {
 		t.Fatalf("expected node label deleting, got %v", updatedNode.Labels)
+	}
+}
+
+func TestBatchDeleteRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name, method, route string
+		deleteDisk          bool
+		wantStatus          int
+		wantState           string
+	}{
+		{"old POST cannot delete", http.MethodPost, "/api/v1/model-files/batch-delete", true, http.StatusNotFound, "ready"},
+		{"DELETE removes label", http.MethodDelete, "/api/v1/model-files", false, http.StatusOK, ""},
+		{"DELETE requests disk removal", http.MethodDelete, "/api/v1/model-files", true, http.StatusOK, "deleting"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const fullKey = "model.modelsphere.dev/model-a"
+			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{fullKey: "ready"}}})
+			srv := New(config.Default(), kube, nil, nil, nil)
+			body, err := json.Marshal(BatchDeleteRequest{Items: []DeleteTarget{{Node: "node-a", Key: "model-a"}}, DeleteDisk: tc.deleteDisk})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(tc.method, tc.route, bytes.NewReader(body)))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d, want %d: %s", rec.Code, tc.wantStatus, rec.Body.String())
+			}
+			node, err := kube.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if node.Labels[fullKey] != tc.wantState {
+				t.Fatalf("label = %q, want %q", node.Labels[fullKey], tc.wantState)
+			}
+			if tc.wantState == "" {
+				if _, found := node.Labels[fullKey]; found {
+					t.Fatal("label was not removed")
+				}
+			}
+			if tc.method == http.MethodPost {
+				for _, action := range kube.Actions() {
+					if action.GetVerb() != "get" {
+						t.Fatalf("old POST mutated Kubernetes: %v", action)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestToCRName(t *testing.T) {
+	seen := map[string]string{}
+	for _, key := range []string{"qwen", "Qwen", "qwen_32b", "qwen-32b", "qwen.32b", "qwen..32b", "qwen.-32b", "___", strings.Repeat("a", 63), strings.Repeat("a", 64), strings.Repeat("a", 63) + "b"} {
+		name := toCRName(key)
+		if errs := validation.IsDNS1123Subdomain(name); len(errs) != 0 {
+			t.Fatalf("%q -> invalid name %q: %v", key, name, errs)
+		}
+		if len(name) > 63 {
+			t.Fatalf("name too long: %q", name)
+		}
+		if previous, exists := seen[name]; exists {
+			t.Fatalf("%q and %q collide as %q", previous, key, name)
+		}
+		seen[name] = key
+		if len(key) <= 63 && len(validation.IsDNS1123Subdomain(key)) == 0 {
+			if name != key {
+				t.Fatalf("valid name %q changed to %q", key, name)
+			}
+		} else {
+			digest := sha256.Sum256([]byte(key))
+			suffix := fmt.Sprintf("-%x", digest[:4])
+			if !strings.HasSuffix(name, suffix) {
+				t.Fatalf("%q missing digest suffix %q", name, suffix)
+			}
+		}
+		if toCRName(key) != name {
+			t.Fatalf("name is not deterministic for %q", key)
+		}
+	}
+}
+
+func TestUpsertModelSourceDistinctKeys(t *testing.T) {
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	srv := New(config.Default(), nil, dyn, nil, nil)
+	for _, key := range []string{"Qwen", "qwen", "qwen_32b", "qwen-32b"} {
+		uri := "hf://org/" + key
+		if err := srv.upsertModelSource(t.Context(), key, uri, "", "/data/model", key, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, key := range []string{"Qwen", "qwen", "qwen_32b", "qwen-32b"} {
+		obj, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), toCRName(key), metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actualKey, _, _ := unstructured.NestedString(obj.Object, "spec", "labelKey")
+		uri, _, _ := unstructured.NestedString(obj.Object, "spec", "uri")
+		if actualKey != key || uri != "hf://org/"+key {
+			t.Fatalf("source overwritten: %v", obj.Object)
+		}
+	}
+}
+
+func TestUpsertModelSourcePreservesSettingsAndRejectsDifferentKey(t *testing.T) {
+	for _, existingKey := range []string{"model-a", "other-model", ""} {
+		t.Run("existing-key="+existingKey, func(t *testing.T) {
+			settings := map[string]any{
+				"authSecretRef":  map[string]any{"name": "private-hub", "namespace": "models", "tokenKey": "token"},
+				"allowPatterns":  []any{"*.safetensors", "config.json"},
+				"ignorePatterns": []any{"*.bin"},
+			}
+			spec := map[string]any{"labelKey": existingKey, "uri": "hf://old/model", "revision": "old", "sizeBytes": int64(10)}
+			for field, value := range settings {
+				spec[field] = value
+			}
+			existing := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": v1alpha1.ModelSourceGVK.Kind,
+				"metadata": map[string]any{"name": "model-a"}, "spec": spec,
+			}}
+			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), existing)
+			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+			srv := New(config.Default(), kube, dyn, nil, nil)
+			body, err := json.Marshal(CreateModelFileRequest{Source: "huggingface", Repo: "new/model", Node: "node-a", TargetSubdir: "model-a", Revision: "new", SizeBytes: 20})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
+			obj, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), "model-a", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if existingKey != "model-a" {
+				if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "labelKey") {
+					t.Fatalf("mismatch status = %d: %s", rec.Code, rec.Body.String())
+				}
+				if !reflect.DeepEqual(obj.Object, existing.Object) {
+					t.Fatalf("mismatched source changed: %v", obj.Object)
+				}
+				if len(kube.Actions()) != 0 {
+					t.Fatalf("mismatched source triggered node actions: %v", kube.Actions())
+				}
+				for _, action := range dyn.Actions() {
+					if action.GetVerb() != "get" {
+						t.Fatalf("mismatched source mutated: %v", action)
+					}
+				}
+				return
+			}
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("update status = %d: %s", rec.Code, rec.Body.String())
+			}
+			for field, want := range settings {
+				got, found, err := unstructured.NestedFieldCopy(obj.Object, "spec", field)
+				if err != nil || !found || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s = %v, want %v (found %v, err %v)", field, got, want, found, err)
+				}
+			}
+			for field, want := range map[string]any{"labelKey": "model-a", "uri": "hf://new/model", "revision": "new", "sizeBytes": int64(20), "targetDir": config.Default().ModelDirs[0], "targetSubdir": "model-a"} {
+				got, _, err := unstructured.NestedFieldCopy(obj.Object, "spec", field)
+				if err != nil || !reflect.DeepEqual(got, want) {
+					t.Fatalf("%s = %v, want %v (err %v)", field, got, want, err)
+				}
+			}
+		})
+	}
+}
+
+func TestUpsertModelSourceLegacyNames(t *testing.T) {
+	for _, tc := range []struct{ key, legacyName string }{
+		{"Qwen", "qwen"},
+		{"qwen_32b", "qwen-32b"},
+	} {
+		key := tc.key
+		for _, legacyKey := range []string{key, "other-model"} {
+			t.Run(key+"/legacy-key="+legacyKey, func(t *testing.T) {
+				settings := map[string]any{
+					"authSecretRef":  map[string]any{"name": "private-hub", "namespace": "models", "tokenKey": "token"},
+					"allowPatterns":  []any{"*.safetensors"},
+					"ignorePatterns": []any{"*.bin"},
+				}
+				spec := map[string]any{"labelKey": legacyKey, "uri": "hf://old/model"}
+				for field, value := range settings {
+					spec[field] = value
+				}
+				legacy := &unstructured.Unstructured{Object: map[string]any{
+					"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": v1alpha1.ModelSourceGVK.Kind,
+					"metadata": map[string]any{"name": tc.legacyName}, "spec": spec,
+				}}
+				dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.ModelSourceGVR: "ModelSourceList"}, legacy)
+				srv := New(config.Default(), nil, dyn, nil, nil)
+				if err := srv.upsertModelSource(t.Context(), key, "hf://new/model", "new", "/data/model", key, 20); err != nil {
+					t.Fatal(err)
+				}
+				objects, err := dyn.Resource(v1alpha1.ModelSourceGVR).List(t.Context(), metav1.ListOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantCount := 1
+				updatedName := tc.legacyName
+				if legacyKey != key {
+					wantCount = 2
+					updatedName = toCRName(key)
+					unchanged, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), tc.legacyName, metav1.GetOptions{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if !reflect.DeepEqual(unchanged.Object, legacy.Object) {
+						t.Fatalf("other key's legacy source changed: %v", unchanged.Object)
+					}
+				}
+				if len(objects.Items) != wantCount {
+					t.Fatalf("source count = %d, want %d: %v", len(objects.Items), wantCount, objects.Items)
+				}
+				updated, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), updatedName, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				for field, want := range map[string]any{"labelKey": key, "uri": "hf://new/model", "revision": "new", "targetDir": "/data/model", "targetSubdir": key, "sizeBytes": int64(20)} {
+					got, _, err := unstructured.NestedFieldCopy(updated.Object, "spec", field)
+					if err != nil || !reflect.DeepEqual(got, want) {
+						t.Fatalf("%s = %v, want %v (err %v)", field, got, want, err)
+					}
+				}
+				for field, want := range settings {
+					got, found, err := unstructured.NestedFieldCopy(updated.Object, "spec", field)
+					if legacyKey == key {
+						if err != nil || !found || !reflect.DeepEqual(got, want) {
+							t.Fatalf("legacy %s = %v, want %v (found %v, err %v)", field, got, want, found, err)
+						}
+					} else if err != nil || found {
+						t.Fatalf("other key's %s copied to new source: %v (found %v, err %v)", field, got, found, err)
+					}
+				}
+			})
+		}
 	}
 }

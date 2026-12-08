@@ -199,9 +199,18 @@ func (r *ChainResolver) finalize(ctx context.Context, key string, src *ResolvedS
 		}
 	}
 
+	// Validate segments before cleaning, which would otherwise hide dot paths.
+	for _, segment := range strings.Split(filepath.ToSlash(strings.TrimSpace(src.TargetSubdir)), "/") {
+		if strings.HasPrefix(segment, ".") || segment == "lost+found" {
+			return nil, fmt.Errorf("invalid targetSubdir %q for %q: ignored path segment %q", src.TargetSubdir, key, segment)
+		}
+	}
 	cleanSub := labelkey.CleanRelPath(src.TargetSubdir)
 	if cleanSub == "" || strings.HasPrefix(cleanSub, "..") || strings.Contains(cleanSub, "/../") || strings.HasPrefix(cleanSub, ".") {
 		return nil, fmt.Errorf("invalid targetSubdir %q for %q", src.TargetSubdir, key)
+	}
+	if len(strings.Split(cleanSub, "/")) > r.cfg.MaxDepth {
+		return nil, fmt.Errorf("targetSubdir %q for %q exceeds maxDepth %d", src.TargetSubdir, key, r.cfg.MaxDepth)
 	}
 	// Ensure the encoded label key of the chosen subdir actually matches the requested key,
 	// or otherwise the post-rename scan would emit a different label key than requested.

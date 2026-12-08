@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	"github.com/modelsphere/model-store/api/v1alpha1"
 	"github.com/modelsphere/model-store/internal/config"
@@ -93,6 +94,16 @@ func (r *Reconciler) ReconcileOnce(ctx context.Context, bgCtx context.Context) e
 		bgCtx = ctx
 	}
 
+	// A failed JSON Patch test can be reported as Invalid (422), while ordinary
+	// optimistic-lock failures use Conflict. Re-read and recompute all intents.
+	return retry.OnError(retry.DefaultBackoff, func(err error) bool {
+		return apierrors.IsConflict(err) || apierrors.IsInvalid(err)
+	}, func() error {
+		return r.reconcileOnce(ctx, bgCtx)
+	})
+}
+
+func (r *Reconciler) reconcileOnce(ctx context.Context, bgCtx context.Context) error {
 	node, err := r.kubeClient.CoreV1().Nodes().Get(ctx, r.nodeName, metav1.GetOptions{})
 	if err != nil {
 		return fmt.Errorf("get node %q: %w", r.nodeName, err)
@@ -169,11 +180,23 @@ func (r *Reconciler) processNodeLabelIntents(bgCtx context.Context, node *corev1
 			}
 			if err := r.downloads.DeleteModel(k, rootDir, relPath); err != nil {
 				r.logger.Error("explicit model deletion failed", "key", k, "err", err)
+				// Keep the delete intent visible and retry it on the next pass.
+				dm.Key = k
+				dm.State = v1alpha1.StateDeleting
+				dm.Message = err.Error()
+				diskSnap.Models[k] = dm
 			} else {
 				delete(diskSnap.Models, k)
 			}
 
 		case v1alpha1.StatePending:
+			// A timeout may finish while the last published intent is still pending.
+			// Only retry a failed attempt after we have published its failure and
+			// the user has changed that failed label back to pending.
+			if job, exists := jobs[k]; exists && job.State == v1alpha1.StateFailed &&
+				r.LastState().DesiredLabels[labelkey.FullKey(r.cfg.LabelPrefix, k)] != string(v1alpha1.StateFailed) {
+				continue
+			}
 			if dm, hasDisk := diskSnap.Models[k]; hasDisk && dm.State == v1alpha1.StateReady {
 				// Already complete on disk; MergeState will promote label directly to ready.
 				continue
@@ -252,6 +275,11 @@ func (r *Reconciler) syncNodeLabels(ctx context.Context, node *corev1.Node, desi
 		return nil
 	}
 
+	// Protect the observation used to build this patch, including newly added
+	// user intents and changes to labels we intend to remove.
+	ops = append([]jsonPatchOp{{
+		Op: "test", Path: "/metadata/resourceVersion", Value: node.ResourceVersion,
+	}}, ops...)
 	payload, err := json.Marshal(ops)
 	if err != nil {
 		return fmt.Errorf("marshal node label patch: %w", err)
@@ -366,7 +394,7 @@ func (r *Reconciler) WatchOwnNode(ctx context.Context, onLabelChange func()) {
 			}
 		}
 
-		watchLoop:
+	watchLoop:
 		for {
 			select {
 			case <-ctx.Done():

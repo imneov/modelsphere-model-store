@@ -113,9 +113,9 @@ type DownloaderConfig struct {
 	Timeout Duration `yaml:"timeout,omitempty"`
 
 	// CLIs overrides executable names/paths for external fetchers.
-	ModelScopeCLI string `yaml:"modelscopeCLI,omitempty"`
+	ModelScopeCLI  string `yaml:"modelscopeCLI,omitempty"`
 	HuggingFaceCLI string `yaml:"huggingfaceCLI,omitempty"`
-	S3CLI         string `yaml:"s3CLI,omitempty"`
+	S3CLI          string `yaml:"s3CLI,omitempty"`
 }
 
 // Duration wraps time.Duration for clean YAML unmarshaling (e.g. "60s", "5m").
@@ -183,7 +183,13 @@ func LoadFile(path string) (*Config, error) {
 
 // Parse parses YAML bytes into a validated Config with defaults filled in.
 func Parse(raw []byte) (*Config, error) {
-	cfg := &Config{}
+	// Seed zero-disableable settings before decoding so omitted YAML keys retain
+	// defaults while explicit zero values remain meaningful.
+	defaults := Default()
+	cfg := &Config{
+		Completeness: CompletenessConfig{RequireStableWindow: defaults.Completeness.RequireStableWindow},
+		Downloader:   DownloaderConfig{MinFreeBytes: defaults.Downloader.MinFreeBytes},
+	}
 	if len(strings.TrimSpace(string(raw))) > 0 {
 		if err := yaml.Unmarshal(raw, cfg); err != nil {
 			return nil, fmt.Errorf("parse config yaml: %w", err)

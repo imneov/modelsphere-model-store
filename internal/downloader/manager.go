@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log/slog"
@@ -50,8 +51,9 @@ type Manager struct {
 
 	sem chan struct{}
 
-	mu   sync.RWMutex
-	jobs map[string]*activeJob
+	mu         sync.RWMutex
+	jobs       map[string]*activeJob
+	modelLocks map[string]*sync.Mutex
 }
 
 func NewManager(cfg *config.Config, res resolver.Resolver, fetcher Fetcher, onChange func(), logger *slog.Logger) *Manager {
@@ -69,13 +71,14 @@ func NewManager(cfg *config.Config, res resolver.Resolver, fetcher Fetcher, onCh
 		maxConc = 1
 	}
 	return &Manager{
-		cfg:      cfg,
-		resolver: res,
-		fetcher:  fetcher,
-		logger:   logger,
-		onChange: onChange,
-		sem:      make(chan struct{}, maxConc),
-		jobs:     make(map[string]*activeJob),
+		cfg:        cfg,
+		resolver:   res,
+		fetcher:    fetcher,
+		logger:     logger,
+		onChange:   onChange,
+		sem:        make(chan struct{}, maxConc),
+		jobs:       make(map[string]*activeJob),
+		modelLocks: make(map[string]*sync.Mutex),
 	}
 }
 
@@ -100,7 +103,7 @@ func (m *Manager) StartDownload(parentCtx context.Context, key string) {
 
 	m.mu.Lock()
 	if existing, ok := m.jobs[key]; ok {
-		if existing.snap.State == v1alpha1.StatePending || existing.snap.State == v1alpha1.StateDownloading {
+		if existing.snap.State == v1alpha1.StatePending || existing.snap.State == v1alpha1.StateDownloading || existing.snap.State == v1alpha1.StateDeleting {
 			m.mu.Unlock()
 			return
 		}
@@ -127,6 +130,14 @@ func (m *Manager) StartDownload(parentCtx context.Context, key string) {
 }
 
 func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
+	lock := m.modelLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if ctx.Err() != nil {
+		m.finishContext(ctx, key, job)
+		return
+	}
+
 	defer func() {
 		if job.cancel != nil {
 			job.cancel()
@@ -138,7 +149,7 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	case m.sem <- struct{}{}:
 		defer func() { <-m.sem }()
 	case <-ctx.Done():
-		m.removeIfCurrent(key, job)
+		m.finishContext(ctx, key, job)
 		return
 	}
 
@@ -149,15 +160,31 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	}
 	src, err := m.resolver.Resolve(ctx, key)
 	if err != nil {
+		if ctx.Err() != nil {
+			m.finishContext(ctx, key, job)
+			return
+		}
 		m.failJob(key, job, fmt.Sprintf("resolve source: %v", err))
 		return
 	}
 
+	if ctx.Err() != nil {
+		m.finishContext(ctx, key, job)
+		return
+	}
+	if !m.cfg.IsConfiguredModelDir(src.TargetDir) {
+		m.failJob(key, job, "source target is outside configured modelDirs")
+		return
+	}
 	// 2. Compute paths strictly inside the user-configured target modelDir.
 	stagingRoot := filepath.Join(src.TargetDir, m.cfg.Downloader.StagingDirName)
 	stagingDir := filepath.Join(stagingRoot, filepath.FromSlash(src.TargetSubdir))
 	finalDir := filepath.Join(src.TargetDir, filepath.FromSlash(src.TargetSubdir))
 
+	if err := ensureStrictlyInside(src.TargetDir, stagingDir); err != nil {
+		m.failJob(key, job, fmt.Sprintf("unsafe staging path: %v", err))
+		return
+	}
 	if err := ensureStrictlyInside(stagingRoot, stagingDir); err != nil {
 		m.failJob(key, job, fmt.Sprintf("unsafe staging path: %v", err))
 		return
@@ -180,7 +207,11 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	}
 
 	// 4. Acquire per-model advisory file lock inside <targetModelDir>/.staging/.locks/
-	lockFile, err := acquireModelLock(stagingRoot, key)
+	if err := ensureStrictlyInside(src.TargetDir, filepath.Join(stagingRoot, ".locks", key+".lock")); err != nil {
+		m.failJob(key, job, fmt.Sprintf("unsafe lock path: %v", err))
+		return
+	}
+	lockFile, err := acquireModelLock(stagingRoot, key, false)
 	if err != nil {
 		m.failJob(key, job, fmt.Sprintf("acquire lock: %v", err))
 		return
@@ -226,18 +257,27 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	})
 	close(progressStop)
 
-	if fetchErr != nil {
-		if ctx.Err() != nil {
-			// Cancelled intentionally: clean up staging dir and remove job.
+	if ctx.Err() != nil {
+		if errors.Is(ctx.Err(), context.Canceled) && ensureStrictlyInside(src.TargetDir, stagingDir) == nil {
 			_ = os.RemoveAll(stagingDir)
-			m.removeIfCurrent(key, job)
-			m.onChange()
-			return
 		}
+		m.finishContext(ctx, key, job)
+		return
+	}
+	if fetchErr != nil {
 		m.failJob(key, job, fmt.Sprintf("download failed: %v", fetchErr))
 		return
 	}
 
+	// Recheck after fetching, before any replacement or promotion.
+	if err := ensureStrictlyInside(src.TargetDir, finalDir); err != nil {
+		m.failJob(key, job, fmt.Sprintf("unsafe target path: %v", err))
+		return
+	}
+	if err := ensureStrictlyInside(src.TargetDir, stagingDir); err != nil {
+		m.failJob(key, job, fmt.Sprintf("unsafe staging path: %v", err))
+		return
+	}
 	// 6. Verify downloaded weights with Phase 1 CompletenessChecker before atomic promote.
 	comp := scanner.CheckCompleteness(stagingDir, checkCfg, time.Now())
 	if comp.State != v1alpha1.StateReady {
@@ -272,21 +312,26 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 func (m *Manager) Cancel(key string) {
 	m.mu.Lock()
 	job, ok := m.jobs[key]
-	if !ok {
+	if !ok || job.snap.State == v1alpha1.StateDeleting {
 		m.mu.Unlock()
 		return
 	}
-	stagingDir := job.snap.StagingDir
+	snap := job.snap
 	cancel := job.cancel
-	delete(m.jobs, key)
+	cancelling := &activeJob{snap: JobSnapshot{Key: key, State: v1alpha1.StateDeleting}}
+	m.jobs[key] = cancelling
 	m.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
-	if stagingDir != "" {
-		_ = os.RemoveAll(stagingDir)
+	lock := m.modelLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	if snap.StagingDir != "" && ensureStrictlyInside(snap.RootDir, snap.StagingDir) == nil {
+		_ = os.RemoveAll(snap.StagingDir)
 	}
+
+	m.removeIfCurrent(key, cancelling)
 	m.onChange()
 }
 
@@ -302,49 +347,99 @@ func (m *Manager) ClearFailed(key string) {
 // DeleteModel explicitly deletes a model's weights and staging files on disk
 // (only called when a node label is explicitly set to "deleting").
 func (m *Manager) DeleteModel(key, rootDir, relPath string) error {
-	m.Cancel(key)
-
-	if rootDir == "" || relPath == "" {
-		// Nothing on disk to delete; remove any matching staging directories across modelDirs.
-		for _, dir := range m.cfg.ModelDirs {
-			cand := filepath.Join(dir, m.cfg.Downloader.StagingDirName, key)
-			if ensureStrictlyInside(filepath.Join(dir, m.cfg.Downloader.StagingDirName), cand) == nil {
-				_ = os.RemoveAll(cand)
-			}
-		}
-		m.onChange()
-		return nil
-	}
-
-	if !m.cfg.IsConfiguredModelDir(rootDir) {
+	if rootDir != "" && !m.cfg.IsConfiguredModelDir(rootDir) {
 		return fmt.Errorf("refusing to delete outside configured modelDirs: %q", rootDir)
 	}
-
-	stagingRoot := filepath.Join(rootDir, m.cfg.Downloader.StagingDirName)
-	stagingDir := filepath.Join(stagingRoot, filepath.FromSlash(relPath))
-	if ensureStrictlyInside(stagingRoot, stagingDir) == nil {
-		_ = os.RemoveAll(stagingDir)
+	m.mu.Lock()
+	previous := m.jobs[key]
+	deleting := &activeJob{snap: JobSnapshot{Key: key, State: v1alpha1.StateDeleting}}
+	m.jobs[key] = deleting
+	if previous != nil && previous.cancel != nil {
+		previous.cancel()
 	}
+	m.mu.Unlock()
+	lock := m.modelLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	defer m.onChange()
+	defer m.removeIfCurrent(key, deleting)
 
-	finalDir := filepath.Join(rootDir, filepath.FromSlash(relPath))
-	if err := ensureStrictlyInside(rootDir, finalDir); err != nil {
-		return fmt.Errorf("refusing unsafe delete target: %w", err)
+	// The scan may predate promotion. Include configured roots, the source and job paths.
+	rels := make(map[string]bool)
+	if relPath != "" {
+		rels[relPath] = true
 	}
-	if err := os.RemoveAll(finalDir); err != nil {
-		return fmt.Errorf("remove model dir %s: %w", finalDir, err)
+	if previous != nil && previous.snap.RelPath != "" {
+		rels[previous.snap.RelPath] = true
 	}
-
-	// Clean up empty org parent dir if nested (e.g. /data/model/Qwen when empty).
-	parent := filepath.Dir(finalDir)
-	if filepath.Clean(parent) != filepath.Clean(rootDir) {
-		if entries, err := os.ReadDir(parent); err == nil && len(entries) == 0 {
-			_ = os.Remove(parent)
+	if m.resolver != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), m.cfg.Downloader.Timeout.Duration)
+		src, err := m.resolver.Resolve(ctx, key)
+		cancel()
+		if err == nil {
+			rels[src.TargetSubdir] = true
 		}
 	}
-
-	m.logger.Info("explicitly deleted model from disk", "key", key, "path", finalDir)
-	m.onChange()
+	if len(rels) == 0 {
+		rels[key] = true
+	}
+	var targets []string
+	var fileLocks []*os.File
+	defer func() {
+		for _, f := range fileLocks {
+			releaseModelLock(f)
+		}
+	}()
+	for _, root := range m.cfg.ModelDirs {
+		stagingRoot := filepath.Join(root, m.cfg.Downloader.StagingDirName)
+		if err := ensureStrictlyInside(root, filepath.Join(stagingRoot, ".locks", key+".lock")); err != nil {
+			return err
+		}
+		f, err := acquireModelLock(stagingRoot, key, true)
+		if err != nil {
+			return err
+		}
+		fileLocks = append(fileLocks, f)
+		for rel := range rels {
+			for _, target := range []string{filepath.Join(root, filepath.FromSlash(rel)), filepath.Join(stagingRoot, filepath.FromSlash(rel))} {
+				if err := ensureStrictlyInside(root, target); err != nil {
+					return fmt.Errorf("refusing unsafe delete target: %w", err)
+				}
+				targets = append(targets, target)
+			}
+		}
+	}
+	for _, target := range targets {
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("remove model dir %s: %w", target, err)
+		}
+		parent := filepath.Dir(target)
+		if !m.cfg.IsConfiguredModelDir(parent) {
+			if entries, err := os.ReadDir(parent); err == nil && len(entries) == 0 {
+				_ = os.Remove(parent)
+			}
+		}
+	}
 	return nil
+}
+
+// modelLock serializes cancellation cleanup, downloads and deletion for a model key.
+func (m *Manager) modelLock(key string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.modelLocks[key] == nil {
+		m.modelLocks[key] = &sync.Mutex{}
+	}
+	return m.modelLocks[key]
+}
+
+func (m *Manager) finishContext(ctx context.Context, key string, job *activeJob) {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		m.failJob(key, job, "download timed out: "+ctx.Err().Error())
+	} else {
+		m.removeIfCurrent(key, job)
+		m.onChange()
+	}
 }
 
 func (m *Manager) pollStagingProgress(stop <-chan struct{}, key string, job *activeJob, stagingDir string) {
@@ -403,18 +498,71 @@ func (m *Manager) removeIfCurrent(key string, job *activeJob) {
 }
 
 func ensureStrictlyInside(root, target string) error {
-	cleanRoot := filepath.Clean(root)
-	cleanTarget := filepath.Clean(target)
-	if cleanTarget == cleanRoot {
-		return fmt.Errorf("target %q equals root %q", cleanTarget, cleanRoot)
+	cleanRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
 	}
-	if !strings.HasPrefix(cleanTarget, cleanRoot+string(filepath.Separator)) {
-		return fmt.Errorf("target %q escapes root %q", cleanTarget, cleanRoot)
+	cleanTarget, err := filepath.Abs(target)
+	if err != nil {
+		return err
+	}
+	rel, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("target %q escapes or equals root %q", target, root)
+	}
+	// Resolve the nearest existing ancestor even when the target has not been created.
+	resolveExisting := func(path string) (string, error) {
+		var missing []string
+		for {
+			_, err := os.Lstat(path)
+			if err == nil {
+				resolved, err := filepath.EvalSymlinks(path)
+				if err != nil {
+					return "", err
+				}
+				for i := len(missing) - 1; i >= 0; i-- {
+					resolved = filepath.Join(resolved, missing[i])
+				}
+				return resolved, nil
+			}
+			if !os.IsNotExist(err) {
+				return "", err
+			}
+			missing = append(missing, filepath.Base(path))
+			path = filepath.Dir(path)
+		}
+	}
+	resolvedRoot, err := resolveExisting(cleanRoot)
+	if err != nil {
+		return err
+	}
+	resolvedTarget, err := resolveExisting(cleanTarget)
+	if err != nil {
+		return err
+	}
+	resolvedRel, err := filepath.Rel(resolvedRoot, resolvedTarget)
+	if err != nil || resolvedRel == "." || resolvedRel == ".." || strings.HasPrefix(resolvedRel, ".."+string(filepath.Separator)) {
+		return fmt.Errorf("resolved target %q escapes root %q", resolvedTarget, resolvedRoot)
+	}
+	// Reject even in-root symlinks: mutable intermediate aliases are not model paths.
+	current := cleanRoot
+	for _, component := range strings.Split(rel, string(filepath.Separator)) {
+		current = filepath.Join(current, component)
+		info, err := os.Lstat(current)
+		if os.IsNotExist(err) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("symlink component %q", current)
+		}
 	}
 	return nil
 }
 
-func acquireModelLock(stagingRoot, key string) (*os.File, error) {
+func acquireModelLock(stagingRoot, key string, wait bool) (*os.File, error) {
 	lockDir := filepath.Join(stagingRoot, ".locks")
 	if err := os.MkdirAll(lockDir, 0o755); err != nil {
 		return nil, err
@@ -423,7 +571,11 @@ func acquireModelLock(stagingRoot, key string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	flags := syscall.LOCK_EX
+	if !wait {
+		flags |= syscall.LOCK_NB
+	}
+	if err := syscall.Flock(int(f.Fd()), flags); err != nil {
 		f.Close()
 		return nil, fmt.Errorf("another download holds lock for %q: %w", key, err)
 	}
