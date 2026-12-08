@@ -1,0 +1,15 @@
+@import "tailwindcss";
+@import "@modelsphere/ui/base.css";
+@import "../src/styles.css";
+@config "../node_modules/@modelsphere/ui/tokens/tailwind-preset.cjs";
+@custom-variant mstore (&);
+@source "../src";
+@source "../node_modules/@modelsphere/ui/src";
+
+html, body, #root { height: 100%; }
+body {
+  margin: 0;
+  background: var(--surface-page);
+  color: var(--foreground);
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+}

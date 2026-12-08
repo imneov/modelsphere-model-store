@@ -1,0 +1,6 @@
+apiVersion: v2
+name: console-model-files
+description: ModelSphere Console plugin for managing node-local model files via model-store
+type: application
+version: 0.1.0
+appVersion: "0.1.0"

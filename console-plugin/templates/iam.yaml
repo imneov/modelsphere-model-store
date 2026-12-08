@@ -1,0 +1,23 @@
+{{- if .Values.iam.create }}
+{{- range $role := list
+  (dict "name" "reader" "ui" "view" "verbs" (list "get"))
+  (dict "name" "creator" "ui" "create" "verbs" (list "get" "create"))
+  (dict "name" "deleter" "ui" "delete" "verbs" (list "get" "create" "delete"))
+}}
+---
+apiVersion: iam.theriseunion.io/v1alpha1
+kind: IAMRole
+metadata:
+  name: {{ printf "model-files-plugin-%s" $role.name }}
+  labels:
+    iam.theriseunion.io/scope: platform
+    iam.theriseunion.io/scope-value: global
+spec:
+  uiPermissions: {{ list "model-files.view" (printf "model-files.%s" $role.ui) | uniq | toJson }}
+  rules:
+    - apiGroups: [iam.theriseunion.io]
+      resources: [backends]
+      resourceNames: [model-store]
+      verbs: {{ $role.verbs | toJson }}
+{{- end }}
+{{- end }}

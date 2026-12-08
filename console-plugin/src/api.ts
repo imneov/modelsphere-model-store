@@ -1,0 +1,252 @@
+export type ModelState =
+  | "pending"
+  | "downloading"
+  | "ready"
+  | "incomplete"
+  | "failed"
+  | "deleting";
+
+export type SourceProvider = "modelscope" | "huggingface" | "stage" | "s3";
+
+export interface DiskStatus {
+  path: string;
+  totalBytes: number;
+  availableBytes: number;
+}
+
+export interface NodeSummary {
+  name: string;
+  ready: boolean;
+  gpuProduct?: string;
+  gpuCount?: string;
+  modelDirs: string[];
+  disks?: DiskStatus[];
+  readyCount: number;
+}
+
+export interface ModelFileItem {
+  id: string;
+  key: string;
+  name: string;
+  source: string;
+  sourceType: string;
+  node: string;
+  state: ModelState;
+  relPath: string;
+  rootDir: string;
+  fullPath: string;
+  format?: string;
+  sizeBytes: number;
+  downloadedBytes: number;
+  expectedBytes: number;
+  fileCount: number;
+  message?: string;
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface HubModel {
+  id: string;
+  name: string;
+  source: string;
+  description?: string;
+  architecture?: string;
+  task?: string;
+  tags?: string[];
+  likes: number;
+  downloads: number;
+  updatedAt?: string;
+  sizeBytes?: number;
+  url?: string;
+}
+
+export interface HubSearchResponse {
+  source: string;
+  page: number;
+  pageSize: number;
+  total: number;
+  items: HubModel[];
+}
+
+export interface HubReadmeResponse {
+  source: string;
+  repo: string;
+  url: string;
+  architecture?: string;
+  task?: string;
+  tags?: string[];
+  readme: string;
+}
+
+export interface StoreConfig {
+  modelDirs: string[];
+  labelPrefix: string;
+  stagingDirName: string;
+  downloaderEnabled: boolean;
+  defaultCatalogScheme: string;
+}
+
+export interface CreateModelFileRequest {
+  source: SourceProvider;
+  repo: string;
+  revision?: string;
+  nodes: string[];
+  targetDir: string;
+  targetSubdir: string;
+  sizeBytes?: number;
+}
+
+export type Transport = (path: string, init?: RequestInit) => Promise<Response>;
+
+export interface ModelStoreApi {
+  getConfig: (signal?: AbortSignal) => Promise<StoreConfig>;
+  listNodes: (signal?: AbortSignal) => Promise<NodeSummary[]>;
+  listModelFiles: (params?: { node?: string; q?: string; state?: string }, signal?: AbortSignal) => Promise<ModelFileItem[]>;
+  createModelFile: (req: CreateModelFileRequest) => Promise<void>;
+  deleteModelFile: (node: string, key: string, deleteDisk: boolean) => Promise<void>;
+  batchDelete: (items: Array<{ node: string; key: string }>, deleteDisk: boolean) => Promise<void>;
+  retryModelFile: (node: string, key: string) => Promise<void>;
+  searchHub: (params: {
+    source: "modelscope" | "huggingface";
+    q?: string;
+    sort?: string;
+    quant?: string;
+    page?: number;
+    pageSize?: number;
+  }, signal?: AbortSignal) => Promise<HubSearchResponse>;
+  fetchHubReadme: (source: "modelscope" | "huggingface", repo: string, signal?: AbortSignal) => Promise<HubReadmeResponse>;
+}
+
+const API_BASE = "/oapis/model-store.modelsphere.dev/v1alpha1/api/v1";
+
+async function parseJson<T>(res: Response): Promise<T> {
+  if (!res.ok) {
+    let msg = `请求失败（HTTP ${res.status}）`;
+    try {
+      const body = (await res.json()) as { error?: string; message?: string };
+      if (body.error || body.message) msg = body.error || body.message || msg;
+    } catch {
+      // ignore non-json error bodies
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export function createApi(transport: Transport, base = API_BASE): ModelStoreApi {
+  const jsonFetch = async <T,>(path: string, init?: RequestInit): Promise<T> => {
+    const res = await transport(`${base}${path}`, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...init?.headers,
+      },
+    });
+    return parseJson<T>(res);
+  };
+
+  return {
+    getConfig: (signal) => jsonFetch<StoreConfig>("/config", { signal }),
+    listNodes: async (signal) => {
+      const data = await jsonFetch<{ items: NodeSummary[] }>("/nodes", { signal });
+      return data.items ?? [];
+    },
+    listModelFiles: async (params, signal) => {
+      const q = new URLSearchParams();
+      if (params?.node) q.set("node", params.node);
+      if (params?.q) q.set("q", params.q);
+      if (params?.state) q.set("state", params.state);
+      const suffix = q.size ? `?${q}` : "";
+      const data = await jsonFetch<{ items: ModelFileItem[] }>(`/model-files${suffix}`, { signal });
+      return data.items ?? [];
+    },
+    createModelFile: async (req) => {
+      await jsonFetch("/model-files", { method: "POST", body: JSON.stringify(req) });
+    },
+    deleteModelFile: async (node, key, deleteDisk) => {
+      await jsonFetch(
+        `/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}?deleteDisk=${deleteDisk ? "true" : "false"}`,
+        { method: "DELETE" },
+      );
+    },
+    batchDelete: async (items, deleteDisk) => {
+      await jsonFetch("/model-files/batch-delete", {
+        method: "POST",
+        body: JSON.stringify({ items, deleteDisk }),
+      });
+    },
+    retryModelFile: async (node, key) => {
+      await jsonFetch(`/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}/retry`, {
+        method: "POST",
+      });
+    },
+    searchHub: (params, signal) => {
+      const q = new URLSearchParams({ source: params.source });
+      if (params.q) q.set("q", params.q);
+      if (params.sort) q.set("sort", params.sort);
+      if (params.quant && params.quant !== "all") q.set("quant", params.quant);
+      if (params.page) q.set("page", String(params.page));
+      if (params.pageSize) q.set("pageSize", String(params.pageSize));
+      return jsonFetch<HubSearchResponse>(`/hub/search?${q}`, { signal });
+    },
+    fetchHubReadme: (source, repo, signal) => {
+      const q = new URLSearchParams({ source, repo });
+      return jsonFetch<HubReadmeResponse>(`/hub/readme?${q}`, { signal });
+    },
+  };
+}
+
+export function formatBytes(bytes?: number): string {
+  if (!bytes || bytes <= 0) return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx++;
+  }
+  return `${val >= 100 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatCompactCount(n?: number): string {
+  if (n === undefined || n === null) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(2)}k`;
+  return String(n);
+}
+
+export function formatDateTime(iso?: string): string {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (v: number) => String(v).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+export function formatRelativeTime(iso?: string): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+  if (diffSec < 3600) return `${Math.max(1, Math.floor(diffSec / 60))} 分钟前`;
+  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
+  const days = Math.floor(diffSec / 86400);
+  if (days < 30) return `${days} 天前`;
+  return `${Math.floor(days / 30)} 个月前`;
+}
+
+export function suggestSubdir(repo: string): string {
+  const clean = repo.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return "";
+  const parts = clean.split("/");
+  return parts[parts.length - 1] ?? clean;
+}
+
+export function previewLabelKey(relPath: string): string {
+  const clean = relPath.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return "<key>";
+  const valid = /^[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$/.test(clean);
+  if (!clean.includes("/") && clean.length <= 63 && valid) return clean;
+  const sanitized = clean.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 54);
+  return `${sanitized || "m"}-<hash>`;
+}

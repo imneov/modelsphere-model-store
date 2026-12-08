@@ -1,0 +1,39 @@
+registration:
+  active: true
+
+iam:
+  create: true
+
+image:
+  repository: ghcr.io/modelsphere/model-stored
+  tag: "0.1.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+replicaCount: 1
+
+serviceAccount:
+  create: true
+  name: ""
+
+service:
+  port: 8080
+
+logLevel: info
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+config:
+  modelDirs:
+    - /data/model
+  labelPrefix: model.modelsphere.dev
+  defaultCatalogScheme: ms
+  downloader:
+    enabled: true
+    stagingDirName: .staging

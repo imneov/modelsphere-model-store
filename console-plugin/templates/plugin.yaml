@@ -1,0 +1,14 @@
+{{- $plugin := fromYaml (.Files.Get "plugin.yaml") -}}
+apiVersion: modelsphere.dev/v1alpha1
+kind: Plugin
+metadata:
+  name: {{ printf "%s--%s" $plugin.group $plugin.name | quote }}
+spec:
+  type: helm
+  scope: platform
+  enabled: {{ .Values.registration.active }}
+  version: {{ .Chart.Version | quote }}
+  chart:
+    name: {{ .Chart.Name | quote }}
+    namespace: {{ .Release.Namespace | quote }}
+    releaseName: {{ .Release.Name | quote }}

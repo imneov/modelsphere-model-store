@@ -1,0 +1,10 @@
+node_modules/
+src/
+preview/
+scripts/
+dist/
+package.json
+package-lock.json
+tsconfig.json
+tsup.config.ts
+frontend/candidates.json

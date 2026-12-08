@@ -2,3 +2,7 @@ bin/
 *.test
 *.out
 .DS_Store
+console-plugin/node_modules/
+console-plugin/dist/
+console-plugin/frontend/
+console-plugin/preview/dist/

@@ -1,0 +1,41 @@
+{{- if .Values.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "model-stored.serviceAccountName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "model-stored.labels" . | nindent 4 }}
+---
+{{- end }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "model-stored.fullname" . }}
+  labels:
+    {{- include "model-stored.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["nodemodels"]
+    verbs: ["get", "list"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["modelsources"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "model-stored.fullname" . }}
+  labels:
+    {{- include "model-stored.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "model-stored.fullname" . }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "model-stored.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

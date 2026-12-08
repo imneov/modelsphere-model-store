@@ -1,0 +1,17 @@
+# Routes /oapis/model-store.modelsphere.dev/v1alpha1/* to model-stored.
+apiVersion: iam.theriseunion.io/v1alpha1
+kind: ReverseProxy
+metadata:
+  name: {{ include "model-stored.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+spec:
+  matcher:
+    method: "*"
+    path: /oapis/model-store.modelsphere.dev/v1alpha1/*
+  upstream:
+    scheme: http
+    host: {{ printf "%s.%s.svc" (include "model-stored.fullname" .) .Release.Namespace | quote }}
+    port: {{ .Values.service.port }}
+  directives:
+    authProxy: true
+    stripPathPrefix: /oapis/model-store.modelsphere.dev/v1alpha1
