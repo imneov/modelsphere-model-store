@@ -24,7 +24,14 @@ export interface NodeSummary {
   readyCount: number;
 }
 
+export interface RecipeRef {
+  catalog: string;
+  model: string;
+  displayName?: string;
+}
+
 export interface ModelFileItem {
+  matchedRecipe?: RecipeRef;
   id: string;
   key: string;
   name: string;

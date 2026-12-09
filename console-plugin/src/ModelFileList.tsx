@@ -251,12 +251,19 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       sortable: true,
       width: 240,
       render: (row) => (
-        <Tooltip>
-          <TooltipTrigger render={<div className="mstore:truncate mstore:font-medium" />}>
-            {row.source}
-          </TooltipTrigger>
-          <TooltipContent>{row.source}</TooltipContent>
-        </Tooltip>
+        <div className="mstore:space-y-1 mstore:min-w-0">
+          <Tooltip>
+            <TooltipTrigger render={<div className="mstore:truncate mstore:font-medium" />}>
+              {row.source}
+            </TooltipTrigger>
+            <TooltipContent>{row.source}</TooltipContent>
+          </Tooltip>
+          {row.matchedRecipe && (
+            <Badge variant="secondary" className="mstore:max-w-full mstore:text-xs">
+              <span className="mstore:truncate">配方: {row.matchedRecipe.displayName || row.matchedRecipe.model}</span>
+            </Badge>
+          )}
+        </div>
       ),
     },
     {
@@ -373,7 +380,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
               >
                 <Rocket className="mstore:size-3.5" />
               </TooltipTrigger>
-              <TooltipContent>使用该本地模型部署推理服务</TooltipContent>
+              <TooltipContent>在该节点部署推理服务（自动锁定节点并填入模型路径）</TooltipContent>
             </Tooltip>
           )}
           {(row.state === "downloading" || row.state === "pending") && (

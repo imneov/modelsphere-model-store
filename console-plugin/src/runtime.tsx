@@ -28,9 +28,16 @@ function ModelFilesPage() {
 
   const handleDeploy = (item: ModelFileItem) => {
     const query = new URLSearchParams({
+      deploy: "1",
+      node: item.node,
+      labelPrefix: "model.modelsphere.dev",
       localPath: item.fullPath,
       modelKey: item.key,
     });
+    if (item.matchedRecipe) {
+      query.set("catalog", item.matchedRecipe.catalog);
+      query.set("model", item.matchedRecipe.model);
+    }
     navigate(`/inferences?${query}`);
   };
 

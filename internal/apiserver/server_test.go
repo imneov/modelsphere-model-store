@@ -7,9 +7,14 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -378,5 +383,156 @@ func TestUpsertModelSourceLegacyNames(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestModelFileRecipeMatching(t *testing.T) {
+	var hits atomic.Int64
+	index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path != "/index-v2.json" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, `{"models":[{"name":"recipe-a","displayName":"Recipe A","source":{"hf":"Org/Model-A","ms":"Other/Model-A"}},{"name":"empty-source"}]}`)
+	}))
+	defer index.Close()
+	cfg := config.Default()
+	cfg.Catalogs = []config.CatalogRef{{Name: "catalog-a", URL: index.URL}}
+	models := []any{}
+	matches := map[string]bool{"recipe-a": true, "label-source": true}
+	cases := []struct {
+		key, rel, name, source string
+		match                  bool
+	}{
+		{"rel", "MODEL-A", "unmatched", "", true},
+		{"normalized-rel", " ./ORG/Model-A/ ", "unmatched", "", true},
+		{"normalized-source", "unmatched", "unmatched", "hf://./Org/Model-A/", true},
+		{"name", "unmatched", "RECIPE-A", "", true},
+		{"hf", "unmatched", "unmatched", "HF://ORG/MODEL-A", true},
+		{"ms", "unmatched", "unmatched", "ms://other/model-a", true},
+		{"miss", "model", "other", "hf://Org/Model-A-extra", false},
+	}
+	for _, tc := range cases {
+		matches[tc.key] = tc.match
+		models = append(models, map[string]any{"key": tc.key, "relPath": tc.rel, "name": tc.name, "source": tc.source, "state": "ready"})
+	}
+	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{cfg.LabelPrefix + "/recipe-a": "pending", cfg.LabelPrefix + "/label-source": "pending"}}}
+	nm := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "model.modelsphere.dev/v1alpha1", "kind": "NodeModel", "metadata": map[string]any{"name": "node-a"}, "status": map[string]any{"nodeName": "node-a", "models": models}}}
+	ms := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "model.modelsphere.dev/v1alpha1", "kind": "ModelSource", "metadata": map[string]any{"name": "label-source"}, "spec": map[string]any{"uri": "hf://Org/Model-A"}}}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm, ms)
+	srv := New(cfg, kubefake.NewSimpleClientset(node), dyn, nil, nil)
+	for range 2 {
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list = %d: %s", rec.Code, rec.Body.String())
+		}
+		var body struct {
+			Items []ModelFileItem `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+			t.Fatal(err)
+		}
+		if len(body.Items) != len(cases)+2 {
+			t.Fatalf("unexpected rows: %+v", body.Items)
+		}
+		for _, item := range body.Items {
+			want := matches[item.Key]
+			if (item.MatchedRecipe != nil) != want {
+				t.Errorf("row %s match = %+v", item.Key, item.MatchedRecipe)
+			}
+			if want && item.MatchedRecipe != nil && *item.MatchedRecipe != (RecipeRef{Catalog: "catalog-a", Model: "recipe-a", DisplayName: "Recipe A"}) {
+				t.Errorf("unexpected ref: %+v", item.MatchedRecipe)
+			}
+		}
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("cache fetched %d times", hits.Load())
+	}
+	// Concurrent readers must reuse the same cached index without data races.
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Go(func() { srv.loadRecipeCatalogs(t.Context()) })
+	}
+	wg.Wait()
+	if hits.Load() != 1 {
+		t.Fatalf("concurrent cache fetched %d times", hits.Load())
+	}
+	// Expired successful data remains available while the catalog is offline.
+	index.Close()
+	cached := srv.catalogCache[index.URL]
+	cached.checkedAt = time.Now().Add(-6 * time.Minute)
+	srv.catalogCache[index.URL] = cached
+	if got := srv.loadRecipeCatalogs(t.Context()); len(got) != 2 {
+		t.Fatalf("offline stale recipes: %+v", got)
+	}
+	if got := matchRecipe(srv.loadRecipeCatalogs(t.Context()), "", "hf://", "ms://"); got != nil {
+		t.Fatalf("empty source matched: %+v", got)
+	}
+	// A cold server with no cached index still lists every local row and omits
+	// recipe metadata when the remote catalog cannot be reached.
+	cold := New(cfg, kubefake.NewSimpleClientset(node), dyn, nil, nil)
+	rec := httptest.NewRecorder()
+	cold.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cold offline list = %d: %s", rec.Code, rec.Body.String())
+	}
+	var offline struct {
+		Items []map[string]json.RawMessage `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &offline); err != nil {
+		t.Fatal(err)
+	}
+	if len(offline.Items) != len(cases)+2 {
+		t.Fatalf("cold offline rows = %d", len(offline.Items))
+	}
+	for _, item := range offline.Items {
+		if _, ok := item["matchedRecipe"]; ok {
+			t.Fatalf("cold offline emitted matchedRecipe: %s", rec.Body.String())
+		}
+	}
+}
+
+func TestRecipeCatalogFallbackAndLocalFiles(t *testing.T) {
+	const doc = `{"models":[{"name":"recipe","source":{"hf":"org/model"}}]}`
+	var hits atomic.Int64
+	index := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.URL.Path == "/index-v2.json" {
+			fmt.Fprint(w, "invalid JSON")
+			return
+		}
+		if r.URL.Path != "/index.json" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, doc)
+	}))
+	defer index.Close()
+	dir := t.TempDir()
+	file := filepath.Join(dir, "index.json")
+	if err := os.WriteFile(file, []byte(doc), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, url := range []string{index.URL, index.URL + "/index.json", dir, "file://" + file} {
+		t.Run(url, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Catalogs = []config.CatalogRef{{Name: "test", URL: url}}
+			srv := New(cfg, nil, nil, nil, nil)
+			got := matchRecipe(srv.loadRecipeCatalogs(t.Context()), "MODEL")
+			if got == nil || got.Model != "recipe" {
+				t.Fatalf("recipe = %+v", got)
+			}
+		})
+	}
+	if hits.Load() != 3 {
+		t.Fatalf("HTTP fallback/direct requests = %d", hits.Load())
+	}
+	cfg := config.Default()
+	cfg.Catalogs = []config.CatalogRef{{Name: "missing", URL: filepath.Join(dir, "missing.json")}, {Name: "working", URL: file}}
+	srv := New(cfg, nil, nil, nil, nil)
+	if got := matchRecipe(srv.loadRecipeCatalogs(t.Context()), "model"); got == nil || got.Catalog != "working" {
+		t.Fatalf("unavailable catalog hid working catalog: %+v", got)
 	}
 }

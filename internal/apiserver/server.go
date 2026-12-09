@@ -8,11 +8,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -33,12 +35,14 @@ import (
 // It reads NodeModel CRs and Nodes directly from Kubernetes and triggers
 // agent actions by upserting ModelSource CRs and patching Node labels.
 type Server struct {
-	cfg        *config.Config
-	kubeClient kubernetes.Interface
-	dynClient  dynamic.Interface
-	hub        *HubClient
-	logger     *slog.Logger
-	mux        *http.ServeMux
+	cfg          *config.Config
+	kubeClient   kubernetes.Interface
+	dynClient    dynamic.Interface
+	hub          *HubClient
+	logger       *slog.Logger
+	mux          *http.ServeMux
+	catalogMu    sync.Mutex
+	catalogCache map[string]recipeCatalogCache
 }
 
 type NodeSummary struct {
@@ -51,7 +55,33 @@ type NodeSummary struct {
 	ReadyCount int                   `json:"readyCount"`
 }
 
+type RecipeRef struct {
+	Catalog     string `json:"catalog"`
+	Model       string `json:"model"`
+	DisplayName string `json:"displayName"`
+}
+
+type recipeCatalogModel struct {
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName"`
+	Source      struct {
+		HF string `json:"hf"`
+		MS string `json:"ms"`
+	} `json:"source"`
+}
+
+type recipeCatalogCache struct {
+	checkedAt time.Time
+	models    []recipeCatalogModel
+}
+
+type recipeCandidate struct {
+	ref   RecipeRef
+	model recipeCatalogModel
+}
+
 type ModelFileItem struct {
+	MatchedRecipe   *RecipeRef          `json:"matchedRecipe,omitempty"`
 	ID              string              `json:"id"`
 	Key             string              `json:"key"`
 	Name            string              `json:"name"`
@@ -187,6 +217,7 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 	nmByNode := s.listNodeModels(ctx)
 	msByKey := s.listModelSources(ctx)
 
+	recipes := s.loadRecipeCatalogs(ctx)
 	items := make([]ModelFileItem, 0)
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
@@ -217,6 +248,11 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					FileCount:       entry.FileCount,
 					Message:         entry.Message,
 				}
+				source := entry.Source
+				if ms := msByKey[entry.Key]; (source == "" || source == "local") && ms != nil {
+					source = ms.Spec.URI
+				}
+				item.MatchedRecipe = matchRecipe(recipes, item.RelPath, item.Name, source)
 				if entry.LastModified != nil {
 					item.CreatedAt = entry.LastModified.UTC().Format(time.RFC3339)
 				} else if entry.UpdatedAt != nil {
@@ -250,17 +286,22 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					rootDir = ms.Spec.TargetDir
 				}
 			}
+			source := ""
+			if ms != nil {
+				source = ms.Spec.URI
+			}
 			items = append(items, ModelFileItem{
-				ID:         n.Name + "/" + mk,
-				Key:        mk,
-				Name:       rel,
-				Source:     srcDisplay,
-				SourceType: srcType,
-				Node:       n.Name,
-				State:      v1alpha1.ModelState(val),
-				RelPath:    rel,
-				RootDir:    rootDir,
-				FullPath:   filepath.Join(rootDir, rel),
+				MatchedRecipe: matchRecipe(recipes, rel, rel, source),
+				ID:            n.Name + "/" + mk,
+				Key:           mk,
+				Name:          rel,
+				Source:        srcDisplay,
+				SourceType:    srcType,
+				Node:          n.Name,
+				State:         v1alpha1.ModelState(val),
+				RelPath:       rel,
+				RootDir:       rootDir,
+				FullPath:      filepath.Join(rootDir, rel),
 			})
 		}
 	}
@@ -795,4 +836,109 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 
 func writeError(w http.ResponseWriter, code int, msg string) {
 	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+// loadRecipeCatalogs uses the resolver's models/source index schema and index-v2
+// preference. Catalog outages do not prevent listing local files; a previous
+// successful index remains usable while refreshes are retried every five minutes.
+func (s *Server) loadRecipeCatalogs(ctx context.Context) []recipeCandidate {
+	s.catalogMu.Lock()
+	defer s.catalogMu.Unlock()
+	if s.catalogCache == nil {
+		s.catalogCache = make(map[string]recipeCatalogCache)
+	}
+	var recipes []recipeCandidate
+	for _, catalog := range s.cfg.Catalogs {
+		cached, ok := s.catalogCache[catalog.URL]
+		if !ok || time.Since(cached.checkedAt) >= 5*time.Minute {
+			urls := []string{catalog.URL}
+			remote := strings.HasPrefix(catalog.URL, "http://") || strings.HasPrefix(catalog.URL, "https://")
+			if remote && !strings.HasSuffix(catalog.URL, ".json") {
+				base := strings.TrimRight(catalog.URL, "/")
+				urls = []string{base + "/index-v2.json", base + "/index.json"}
+			} else if !remote {
+				local := strings.TrimPrefix(catalog.URL, "file://")
+				urls = []string{local}
+				if info, err := os.Stat(local); err == nil && info.IsDir() {
+					urls = []string{filepath.Join(local, "index-v2.json"), filepath.Join(local, "index.json")}
+				}
+			}
+			var loadErr error
+			for _, url := range urls {
+				var data []byte
+				if remote {
+					var req *http.Request
+					req, loadErr = http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+					if loadErr == nil {
+						client := &http.Client{Timeout: 5 * time.Second}
+						var resp *http.Response
+						resp, loadErr = client.Do(req)
+						if loadErr == nil {
+							if resp.StatusCode == http.StatusOK {
+								data, loadErr = io.ReadAll(io.LimitReader(resp.Body, 16*1024*1024))
+							} else {
+								loadErr = fmt.Errorf("catalog HTTP %d", resp.StatusCode)
+							}
+							resp.Body.Close()
+						}
+					}
+				} else {
+					data, loadErr = os.ReadFile(url)
+				}
+				if loadErr != nil {
+					continue
+				}
+				var doc struct {
+					Models []recipeCatalogModel `json:"models"`
+				}
+				loadErr = json.Unmarshal(data, &doc)
+				if loadErr != nil {
+					continue
+				}
+				cached.models = doc.Models
+				break
+			}
+			if loadErr != nil {
+				s.logger.Warn("recipe catalog unavailable", "catalog", catalog.Name, "error", loadErr)
+			}
+			cached.checkedAt = time.Now()
+			s.catalogCache[catalog.URL] = cached
+		}
+		for _, model := range cached.models {
+			if strings.TrimSpace(model.Name) == "" {
+				continue
+			}
+			recipes = append(recipes, recipeCandidate{ref: RecipeRef{Catalog: catalog.Name, Model: model.Name, DisplayName: model.DisplayName}, model: model})
+		}
+	}
+	return recipes
+}
+
+func normalizeRecipeValue(value string) string {
+	value = strings.ToLower(strings.TrimSpace(value))
+	value = strings.TrimPrefix(strings.TrimPrefix(value, "ms://"), "hf://")
+	return labelkey.CleanRelPath(value)
+}
+
+func matchRecipe(recipes []recipeCandidate, values ...string) *RecipeRef {
+	for _, recipe := range recipes {
+		hf := normalizeRecipeValue(recipe.model.Source.HF)
+		candidates := []string{hf, normalizeRecipeValue(recipe.model.Source.MS), normalizeRecipeValue(recipe.model.Name)}
+		if hf != "" {
+			candidates = append(candidates, path.Base(hf))
+		}
+		for _, value := range values {
+			value = normalizeRecipeValue(value)
+			if value == "" {
+				continue
+			}
+			for _, candidate := range candidates {
+				if candidate != "" && value == candidate {
+					ref := recipe.ref
+					return &ref
+				}
+			}
+		}
+	}
+	return nil
 }
