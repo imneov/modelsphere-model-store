@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -45,7 +46,13 @@ type HubReadmeResponse struct {
 	Architecture string   `json:"architecture,omitempty"`
 	Task         string   `json:"task,omitempty"`
 	Tags         []string `json:"tags,omitempty"`
+	SizeBytes    int64    `json:"sizeBytes,omitempty"`
 	Readme       string   `json:"readme"`
+}
+
+type repoSizeCacheEntry struct {
+	sizeBytes int64
+	checkedAt time.Time
 }
 
 // HubClient queries upstream model hubs (ModelScope / HuggingFace) server-side
@@ -54,6 +61,8 @@ type HubClient struct {
 	httpClient         *http.Client
 	modelScopeEndpoint string
 	hfEndpoint         string
+	sizeMu             sync.Mutex
+	sizeCache          map[string]repoSizeCacheEntry
 }
 
 func NewHubClient() *HubClient {
@@ -296,12 +305,17 @@ func (c *HubClient) FetchReadme(ctx context.Context, source, repo string) (*HubR
 		return nil, fmt.Errorf("fetch readme: %w", err)
 	}
 	defer resp.Body.Close()
+	sizeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	sizeBytes, _ := c.FetchRepoSize(sizeCtx, source, repo)
+	cancel()
+
 	if resp.StatusCode != http.StatusOK {
 		return &HubReadmeResponse{
-			Source: source,
-			Repo:   repo,
-			URL:    pageURL,
-			Readme: fmt.Sprintf("# %s\n\n未能加载远程 README.md（HTTP %d）。你仍可以直接选择目标节点并保存下载。", repo, resp.StatusCode),
+			Source:    source,
+			Repo:      repo,
+			URL:       pageURL,
+			SizeBytes: sizeBytes,
+			Readme:    fmt.Sprintf("# %s\n\n未能加载远程 README.md（HTTP %d）。你仍可以直接选择目标节点并保存下载。", repo, resp.StatusCode),
 		}, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
@@ -310,11 +324,141 @@ func (c *HubClient) FetchReadme(ctx context.Context, source, repo string) (*HubR
 	}
 
 	return &HubReadmeResponse{
-		Source: source,
-		Repo:   repo,
-		URL:    pageURL,
-		Readme: stripFrontMatter(string(raw)),
+		Source:    source,
+		Repo:      repo,
+		URL:       pageURL,
+		SizeBytes: sizeBytes,
+		Readme:    stripFrontMatter(string(raw)),
 	}, nil
+}
+
+// FetchRepoSize queries the upstream hub API for the total byte size of all files
+// in a model repository, caching results in memory for 15 minutes (2 minutes on error).
+func (c *HubClient) FetchRepoSize(ctx context.Context, source, repo string) (int64, error) {
+	repo = strings.Trim(strings.TrimSpace(repo), "/")
+	if repo == "" || strings.Contains(repo, "..") {
+		return 0, fmt.Errorf("invalid repo %q", repo)
+	}
+	normSource := strings.ToLower(strings.TrimSpace(source))
+	switch normSource {
+	case "ms":
+		normSource = "modelscope"
+	case "hf":
+		normSource = "huggingface"
+	}
+	cacheKey := normSource + ":" + repo
+
+	c.sizeMu.Lock()
+	if c.sizeCache != nil {
+		if entry, ok := c.sizeCache[cacheKey]; ok {
+			ttl := 15 * time.Minute
+			if entry.sizeBytes == 0 {
+				ttl = 2 * time.Minute
+			}
+			if time.Since(entry.checkedAt) < ttl {
+				c.sizeMu.Unlock()
+				return entry.sizeBytes, nil
+			}
+		}
+	}
+	c.sizeMu.Unlock()
+
+	var total int64
+	var err error
+	switch normSource {
+	case "modelscope":
+		total, err = c.fetchModelScopeSize(ctx, repo)
+	case "huggingface":
+		total, err = c.fetchHuggingFaceSize(ctx, repo)
+	default:
+		return 0, fmt.Errorf("unsupported hub source %q", source)
+	}
+
+	c.sizeMu.Lock()
+	if c.sizeCache == nil {
+		c.sizeCache = make(map[string]repoSizeCacheEntry)
+	}
+	if err == nil && total > 0 {
+		c.sizeCache[cacheKey] = repoSizeCacheEntry{sizeBytes: total, checkedAt: time.Now()}
+	} else if _, exists := c.sizeCache[cacheKey]; !exists {
+		c.sizeCache[cacheKey] = repoSizeCacheEntry{sizeBytes: 0, checkedAt: time.Now()}
+	}
+	c.sizeMu.Unlock()
+	return total, err
+}
+
+func (c *HubClient) fetchModelScopeSize(ctx context.Context, repo string) (int64, error) {
+	endpoint := fmt.Sprintf("%s/api/v1/models/%s/repo/files?Recursive=True", c.modelScopeEndpoint, repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "modelsphere-model-store/0.1")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("modelscope repo files returned HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Data struct {
+			Files []struct {
+				Type string `json:"Type"`
+				Size int64  `json:"Size"`
+			} `json:"Files"`
+		} `json:"Data"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8*1024*1024)).Decode(&parsed); err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, f := range parsed.Data.Files {
+		if strings.EqualFold(f.Type, "blob") && f.Size > 0 {
+			total += f.Size
+		}
+	}
+	return total, nil
+}
+
+func (c *HubClient) fetchHuggingFaceSize(ctx context.Context, repo string) (int64, error) {
+	endpoint := fmt.Sprintf("%s/api/models/%s?blobs=true", c.hfEndpoint, repo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("User-Agent", "modelsphere-model-store/0.1")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("huggingface repo blobs returned HTTP %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Siblings []struct {
+			Size int64 `json:"size"`
+			LFS  *struct {
+				Size int64 `json:"size"`
+			} `json:"lfs"`
+		} `json:"siblings"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8*1024*1024)).Decode(&parsed); err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, s := range parsed.Siblings {
+		if s.LFS != nil && s.LFS.Size > 0 {
+			total += s.LFS.Size
+		} else if s.Size > 0 {
+			total += s.Size
+		}
+	}
+	return total, nil
 }
 
 func stripFrontMatter(md string) string {

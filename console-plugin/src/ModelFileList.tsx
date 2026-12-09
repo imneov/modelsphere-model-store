@@ -370,31 +370,50 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       key: "state",
       title: "状态",
       sortable: true,
-      width: 170,
+      width: 210,
       render: (row) => {
         const meta = stateMeta(row);
-        const pct =
+        const rawPct =
           row.state === "downloading" && row.expectedBytes > 0
-            ? Math.min(99, Math.round((row.downloadedBytes / row.expectedBytes) * 100))
+            ? Math.min(99, (row.downloadedBytes / row.expectedBytes) * 100)
             : null;
+        const pctLabel =
+          rawPct === null
+            ? null
+            : rawPct > 0 && rawPct < 10
+              ? `${Math.max(0.1, Number(rawPct.toFixed(1)))}%`
+              : `${Math.round(rawPct)}%`;
         return (
           <div className="mstore:space-y-1">
             <Tooltip>
               <TooltipTrigger render={<div className="mstore:inline-flex mstore:items-center mstore:gap-1.5" />}>
                 <StatusIndicator variant={meta.variant} animated={meta.animated} label={meta.label} />
-                {pct !== null && (
-                  <span className="mstore:text-xs mstore:text-muted-foreground">{pct}%</span>
+                {pctLabel !== null && (
+                  <span className="mstore:font-mono mstore:text-xs mstore:text-muted-foreground">{pctLabel}</span>
                 )}
               </TooltipTrigger>
               {row.message && <TooltipContent>{row.message}</TooltipContent>}
             </Tooltip>
-            {pct !== null && (
-              <div className="mstore:h-1.5 mstore:w-28 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
-                <div
-                  className="mstore:h-full mstore:rounded-full mstore:bg-primary mstore:transition-all"
-                  style={{ width: `${pct}%` }}
-                />
-              </div>
+            {row.state === "downloading" && (
+              <>
+                <div className="mstore:h-1.5 mstore:w-36 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
+                  {rawPct !== null ? (
+                    <div
+                      className="mstore:h-full mstore:rounded-full mstore:bg-primary mstore:transition-all"
+                      style={{ width: `${Math.max(rawPct, row.downloadedBytes > 0 ? 2 : 0)}%` }}
+                    />
+                  ) : (
+                    <div className="mstore-progress-indeterminate mstore:h-full mstore:rounded-full mstore:bg-primary" />
+                  )}
+                </div>
+                <div className="mstore:font-mono mstore:text-[11px] mstore:text-muted-foreground">
+                  {row.expectedBytes > 0
+                    ? `${formatBytes(row.downloadedBytes)} / ${formatBytes(row.expectedBytes)}`
+                    : row.downloadedBytes > 0
+                      ? `已下载 ${formatBytes(row.downloadedBytes)}`
+                      : "准备下载…"}
+                </div>
+              </>
             )}
           </div>
         );

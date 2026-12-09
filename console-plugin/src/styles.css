@@ -341,3 +341,17 @@
   border: 0;
   border-top: 1px solid var(--border);
 }
+
+@keyframes mstore-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.mstore-progress-indeterminate {
+  width: 40%;
+  animation: mstore-indeterminate 1.4s ease-in-out infinite;
+}

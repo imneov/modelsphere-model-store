@@ -83,6 +83,7 @@ export interface HubReadmeResponse {
   architecture?: string;
   task?: string;
   tags?: string[];
+  sizeBytes?: number;
   readme: string;
 }
 

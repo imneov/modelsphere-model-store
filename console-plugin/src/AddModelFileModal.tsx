@@ -315,7 +315,7 @@ export function AddModelFileModal({
               nodes: [selectedNode],
               targetDir,
               targetSubdir: targetSubdir.trim(),
-              sizeBytes: selectedModel?.sizeBytes,
+              sizeBytes: readmeData?.sizeBytes || selectedModel?.sizeBytes,
             },
       )
       .then(() => {
@@ -707,9 +707,9 @@ export function AddModelFileModal({
                               {readmeData?.task || selectedModel.task}
                             </Badge>
                           )}
-                          {!!selectedModel.sizeBytes && (
+                          {!!(readmeData?.sizeBytes || selectedModel.sizeBytes) && (
                             <Badge variant="outline">
-                              预计大小：{formatBytes(selectedModel.sizeBytes)}
+                              预计大小：{formatBytes(readmeData?.sizeBytes || selectedModel.sizeBytes)}
                             </Badge>
                           )}
                         </div>

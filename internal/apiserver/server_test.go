@@ -791,3 +791,90 @@ func TestLocalRegistrationDeleteProtectsAliases(t *testing.T) {
 		})
 	}
 }
+
+func TestFetchRepoSizeAndDownloadingProgress(t *testing.T) {
+	msMux := http.NewServeMux()
+	msMux.HandleFunc("/api/v1/models/Org/Demo/repo/files", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"Data": map[string]any{
+				"Files": []map[string]any{
+					{"Type": "blob", "Size": 1000},
+					{"Type": "tree", "Size": 99999},
+					{"Type": "blob", "Size": 2500},
+				},
+			},
+		})
+	})
+	msSrv := httptest.NewServer(msMux)
+	defer msSrv.Close()
+
+	hfMux := http.NewServeMux()
+	hfMux.HandleFunc("/api/models/Org/DemoHF", func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"siblings": []map[string]any{
+				{"size": 500},
+				{"size": 100, "lfs": map[string]any{"size": 4000}},
+			},
+		})
+	})
+	hfSrv := httptest.NewServer(hfMux)
+	defer hfSrv.Close()
+
+	hub := NewHubClient()
+	hub.modelScopeEndpoint = msSrv.URL
+	hub.hfEndpoint = hfSrv.URL
+
+	msSize, err := hub.FetchRepoSize(t.Context(), "modelscope", "Org/Demo")
+	if err != nil || msSize != 3500 {
+		t.Fatalf("modelscope size = (%d, %v), want (3500, nil)", msSize, err)
+	}
+	hfSize, err := hub.FetchRepoSize(t.Context(), "huggingface", "Org/DemoHF")
+	if err != nil || hfSize != 4500 {
+		t.Fatalf("huggingface size = (%d, %v), want (4500, nil)", hfSize, err)
+	}
+
+	cfg := &config.Config{ModelDirs: []string{"/models"}, LabelPrefix: "model.modelsphere.dev"}
+	scheme := runtime.NewScheme()
+	nm := &v1alpha1.NodeModel{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpu-1"},
+		Status: v1alpha1.NodeModelStatus{
+			NodeName: "gpu-1",
+			Models: []v1alpha1.NodeModelEntry{{
+				Key:             "Demo",
+				Name:            "Demo",
+				RelPath:         "Demo",
+				RootDir:         "/models",
+				FullPath:        "/models/Demo",
+				State:           v1alpha1.StateDownloading,
+				Source:          "ms://Org/Demo",
+				DownloadedBytes: 700,
+				ExpectedBytes:   0,
+			}},
+		},
+	}
+	nmU, err := nm.ToUnstructured()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		v1alpha1.NodeModelGVR:   "NodeModelList",
+		v1alpha1.ModelSourceGVR: "ModelSourceList",
+	}, nmU)
+	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-1"}})
+	srv := New(cfg, kube, dyn, hub, nil)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/model-files = %d: %s", rec.Code, rec.Body.String())
+	}
+	var res struct {
+		Items []ModelFileItem `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &res); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Items) != 1 || res.Items[0].ExpectedBytes != 3500 {
+		t.Fatalf("items = %+v, want expectedBytes=3500", res.Items)
+	}
+}

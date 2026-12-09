@@ -262,8 +262,16 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					Message:         entry.Message,
 				}
 				source := entry.Source
-				if ms := msByKey[entry.Key]; (source == "" || source == "local") && ms != nil {
-					source = ms.Spec.URI
+				if ms := msByKey[entry.Key]; ms != nil {
+					if source == "" || source == "local" {
+						source = ms.Spec.URI
+					}
+					if item.ExpectedBytes <= 0 && ms.Spec.SizeBytes > 0 {
+						item.ExpectedBytes = ms.Spec.SizeBytes
+					}
+				}
+				if (item.State == v1alpha1.StateDownloading || item.State == v1alpha1.StatePending) && item.ExpectedBytes <= 0 {
+					item.ExpectedBytes = s.resolveExpectedBytes(ctx, source)
 				}
 				item.MatchedRecipe = matchRecipe(recipes, item.RelPath, item.Name, source)
 				if entry.LastModified != nil {
@@ -468,9 +476,14 @@ func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	sizeBytes := req.SizeBytes
+	if sizeBytes <= 0 {
+		sizeBytes = s.resolveExpectedBytes(ctx, uri)
+	}
+
 	// Upsert ModelSource CR so the node's model-store-agent knows where to fetch from.
 	if s.dynClient != nil {
-		if err := s.upsertModelSource(ctx, key, uri, req.Revision, targetDir, subdir, req.SizeBytes); err != nil {
+		if err := s.upsertModelSource(ctx, key, uri, req.Revision, targetDir, subdir, sizeBytes); err != nil {
 			writeError(w, http.StatusBadGateway, fmt.Sprintf("upsert ModelSource %q: %v", key, err))
 			return
 		}
@@ -999,6 +1012,30 @@ func dedupeStrings(in []string) []string {
 		out = append(out, s)
 	}
 	return out
+}
+
+func (s *Server) resolveExpectedBytes(ctx context.Context, uri string) int64 {
+	if s.hub == nil {
+		return 0
+	}
+	var source, repo string
+	switch {
+	case strings.HasPrefix(uri, "ms://"):
+		source = "modelscope"
+		repo = strings.TrimPrefix(uri, "ms://")
+	case strings.HasPrefix(uri, "hf://"):
+		source = "huggingface"
+		repo = strings.TrimPrefix(uri, "hf://")
+	default:
+		return 0
+	}
+	sizeCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	total, err := s.hub.FetchRepoSize(sizeCtx, source, repo)
+	if err != nil || total <= 0 {
+		return 0
+	}
+	return total
 }
 
 func firstNonEmpty(vals ...string) string {
