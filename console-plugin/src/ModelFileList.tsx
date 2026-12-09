@@ -670,21 +670,6 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                   ))}
                 </SelectContent>
               </Select>
-
-              {stateCounts.downloading > 0 && (
-                <Button
-                  type="button"
-                  size="sm"
-                  variant={stateFilter === "downloading" ? "default" : "outline"}
-                  onClick={() => {
-                    setStateFilter((cur) => (cur === "downloading" ? "all" : "downloading"));
-                    setPage(1);
-                  }}
-                >
-                  <Download className="mstore:size-3.5" />
-                  下载中 ({stateCounts.downloading})
-                </Button>
-              )}
             </div>
           }
           toolbarLeft={
