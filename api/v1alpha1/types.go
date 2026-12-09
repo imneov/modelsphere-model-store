@@ -38,17 +38,30 @@ func IsValidState(s string) bool {
 type NodeModel struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              NodeModelSpec   `json:"spec,omitempty"`
 	Status            NodeModelStatus `json:"status,omitempty"`
 }
 
+// RegisteredLocalPath records a host directory explicitly registered on a node.
+type RegisteredLocalPath struct {
+	Key     string       `json:"key"`
+	Name    string       `json:"name"`
+	Path    string       `json:"path"`
+	AddedAt *metav1.Time `json:"addedAt,omitempty"`
+}
+
+type NodeModelSpec struct {
+	RegisteredPaths []RegisteredLocalPath `json:"registeredPaths,omitempty"`
+}
+
 type NodeModelStatus struct {
-	NodeName         string             `json:"nodeName"`
-	LastSyncTime     *metav1.Time       `json:"lastSyncTime,omitempty"`
-	TotalCount       int                `json:"totalCount"`
-	ReadyCount       int                `json:"readyCount"`
-	DownloadingCount int                `json:"downloadingCount"`
-	Disks            []DiskStatus       `json:"disks,omitempty"`
-	Models           []NodeModelEntry   `json:"models,omitempty"`
+	NodeName         string           `json:"nodeName"`
+	LastSyncTime     *metav1.Time     `json:"lastSyncTime,omitempty"`
+	TotalCount       int              `json:"totalCount"`
+	ReadyCount       int              `json:"readyCount"`
+	DownloadingCount int              `json:"downloadingCount"`
+	Disks            []DiskStatus     `json:"disks,omitempty"`
+	Models           []NodeModelEntry `json:"models,omitempty"`
 }
 
 type DiskStatus struct {
@@ -120,6 +133,13 @@ func (nm *NodeModel) ToUnstructured() (*unstructured.Unstructured, error) {
 // DeepCopyObjectLike returns a shallow/safe copy of NodeModel without mutating the receiver.
 func (nm *NodeModel) DeepCopyObjectLike() *NodeModel {
 	cp := *nm
+	if nm.Spec.RegisteredPaths != nil {
+		cp.Spec.RegisteredPaths = make([]RegisteredLocalPath, len(nm.Spec.RegisteredPaths))
+		copy(cp.Spec.RegisteredPaths, nm.Spec.RegisteredPaths)
+		for i := range cp.Spec.RegisteredPaths {
+			cp.Spec.RegisteredPaths[i].AddedAt = nm.Spec.RegisteredPaths[i].AddedAt.DeepCopy()
+		}
+	}
 	return &cp
 }
 

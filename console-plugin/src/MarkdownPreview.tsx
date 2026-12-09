@@ -6,7 +6,30 @@ interface MarkdownPreviewProps {
 
 // Safe, zero-dependency Markdown renderer for ModelScope / HuggingFace README cards.
 export function MarkdownPreview({ markdown }: MarkdownPreviewProps) {
-  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  // Convert README HTML to Markdown text, never to DOM or trusted HTML.
+  // Preserve fenced examples so HTML/code snippets remain readable as code.
+  const normalized = markdown.replace(/\r\n?/g, "\n").replace(/^\uFEFF?---[ \t]*\n[\s\S]*?\n---[ \t]*(?:\n|$)/, "");
+  const text = normalized.split(/(^[ \t]*```[^\n]*\n[\s\S]*?(?:^[ \t]*```[^\n]*(?:\n|$)|(?![\s\S]))|``[^\n]*?``|`[^`\n]*`)/m)
+    .map((part, index) => {
+      if (index % 2) return part;
+      return part
+        .replace(/<!--[\s\S]*?-->/g, "")
+        .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+        .replace(/<h([1-3])\b[^>]*>([\s\S]*?)<\/h\1\s*>/gi, (_, level: string, content: string) => `\n${"#".repeat(Number(level))} ${content.trim()}\n`)
+        .replace(/<a\b([^>]*)>([\s\S]*?)<\/a\s*>/gi, (_, attributes: string, label: string) => {
+          const href = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i.exec(attributes);
+          const url = href?.[1] ?? href?.[2] ?? href?.[3] ?? "";
+          return /^https:\/\//i.test(url) ? `[${label}](${url})` : label;
+        })
+        .replace(/<(strong|b)\b[^>]*>([\s\S]*?)<\/\1\s*>/gi, "**$2**")
+        .replace(/<code\b[^>]*>([\s\S]*?)<\/code\s*>/gi, "`$1`")
+        .replace(/<br\b[^>]*>|<\/(?:p|div|li|tr)\s*>/gi, "\n")
+        .replace(/<\/?[a-z][^>]*>/gi, "")
+        .replace(/&(amp|lt|gt|quot|#39|nbsp);/g, (entity) => ({
+          "&amp;": "&", "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#39;": "'", "&nbsp;": " ",
+        })[entity] ?? entity);
+    }).join("");
+  const lines = text.split("\n");
   const blocks: ReactNode[] = [];
 
   let i = 0;
@@ -43,6 +66,41 @@ export function MarkdownPreview({ markdown }: MarkdownPreviewProps) {
       continue;
     }
 
+    if (/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      blocks.push(<hr key={key++} />);
+      i++;
+      continue;
+    }
+
+    if (/^\s*>/.test(line)) {
+      const quote: string[] = [];
+      while (i < lines.length && /^\s*>/.test(lines[i])) {
+        quote.push(lines[i].replace(/^\s*>\s?/, ""));
+        i++;
+      }
+      blocks.push(<blockquote key={key++}>{renderInline(quote.join(" "))}</blockquote>);
+      continue;
+    }
+
+    if (line.includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1])) {
+      const headers = tableCells(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes("|") && lines[i].trim()) {
+        rows.push(tableCells(lines[i]));
+        i++;
+      }
+      blocks.push(
+        <div key={key++} className="mstore-readme-table">
+          <table>
+            <thead><tr>{headers.map((cell, index) => <th key={index}>{renderInline(cell)}</th>)}</tr></thead>
+            <tbody>{rows.map((row, index) => <tr key={index}>{headers.map((_, column) => <td key={column}>{renderInline(row[column] ?? "")}</td>)}</tr>)}</tbody>
+          </table>
+        </div>,
+      );
+      continue;
+    }
+
     // Unordered list
     if (/^\s*[-*•]\s+/.test(line)) {
       const items: ReactNode[] = [];
@@ -67,7 +125,10 @@ export function MarkdownPreview({ markdown }: MarkdownPreviewProps) {
       lines[i].trim() !== "" &&
       !lines[i].trim().startsWith("```") &&
       !/^#{1,3}\s+/.test(lines[i].trim()) &&
-      !/^\s*[-*•]\s+/.test(lines[i])
+      !/^\s*[-*•]\s+/.test(lines[i]) &&
+      !/^\s*>/.test(lines[i]) &&
+      !/^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(lines[i]) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableDivider(lines[i + 1]))
     ) {
       para.push(lines[i].trim());
       i++;
@@ -76,6 +137,15 @@ export function MarkdownPreview({ markdown }: MarkdownPreviewProps) {
   }
 
   return <div className="mstore-readme mstore:text-sm mstore:text-foreground">{blocks}</div>;
+}
+
+function tableCells(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((cell) => cell.trim());
+}
+
+function isTableDivider(line: string): boolean {
+  const cells = tableCells(line);
+  return line.includes("|") && cells.length > 0 && cells.every((cell) => /^:?-{3,}:?$/.test(cell));
 }
 
 function renderInline(text: string): ReactNode[] {
@@ -103,7 +173,7 @@ function renderInline(text: string): ReactNode[] {
           rel="noreferrer"
           className="mstore:text-primary mstore:underline-offset-2 mstore:hover:underline"
         >
-          {match[2]}
+          {renderInline(match[2])}
         </a>,
       );
     } else if (token.startsWith("http")) {

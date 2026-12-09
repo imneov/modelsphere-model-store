@@ -136,3 +136,27 @@ func TestScannerDiffusersAndDirectoryAliases(t *testing.T) {
 		t.Fatalf("alias metadata differs: direct=%+v alias=%+v", direct, alias)
 	}
 }
+
+func TestScanExternalPathDirectAndUnavailable(t *testing.T) {
+	cfg := config.Default()
+	cfg.HostRootPath = t.TempDir()
+	cfg.Completeness.RequireStableWindow = config.Duration{Duration: time.Minute}
+	direct := filepath.Join(t.TempDir(), "direct-model")
+	writeFileWithAge(t, filepath.Join(direct, "model.gguf"), []byte("weights"), 0)
+	// A conflicting host-root location must not replace an accessible direct path.
+	writeFileWithAge(t, filepath.Join(cfg.HostRootPath, direct, "partial.part"), []byte("partial"), 0)
+	sc := New(cfg, nil)
+	sc.nowFn = func() time.Time { return time.Now().Add(2 * time.Minute) }
+	got, ok := sc.ScanExternalPath(direct, "registered-key", "display-name")
+	if !ok || got.State != v1alpha1.StateReady || got.Format != "gguf" || got.SizeBytes != 7 || got.FileCount != 1 || got.LastModified.IsZero() {
+		t.Fatalf("expected direct directory completeness with scanner clock, got %+v, accessible=%v", got, ok)
+	}
+	if got.Key != "registered-key" || got.Name != "display-name" || got.RelPath != "display-name" || got.FullPath != direct || got.RootDir != filepath.Dir(direct) {
+		t.Fatalf("unexpected registered identity: %+v", got)
+	}
+	for _, unavailable := range []string{filepath.Join(t.TempDir(), "missing"), filepath.Join(direct, "model.gguf")} {
+		if got, ok := sc.ScanExternalPath(unavailable, "key", "name"); ok {
+			t.Fatalf("expected unavailable/non-directory to be rejected: %s, %+v", unavailable, got)
+		}
+	}
+}

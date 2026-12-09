@@ -192,7 +192,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
 
   const openDeleteFor = (targets: ModelFileItem[]) => {
     const hasOnlyActive = targets.every((t) => t.state === "pending" || t.state === "downloading");
-    setDeleteDialog({ targets, deleteDisk: !hasOnlyActive });
+    setDeleteDialog({ targets, deleteDisk: !hasOnlyActive && !targets.every((t) => t.sourceType === "local-registered") });
   };
 
   const confirmDelete = async () => {
@@ -259,9 +259,26 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
             <TooltipContent>{row.source}</TooltipContent>
           </Tooltip>
           {row.matchedRecipe && (
-            <Badge variant="secondary" className="mstore:max-w-full mstore:text-xs">
-              <span className="mstore:truncate">配方: {row.matchedRecipe.displayName || row.matchedRecipe.model}</span>
-            </Badge>
+            <Tooltip>
+              <TooltipTrigger
+                render={
+                  <Badge variant="secondary" className="mstore:max-w-full mstore:text-xs" />
+                }
+              >
+                <span className="mstore:truncate">
+                  模型库: {row.matchedRecipe.displayName || row.matchedRecipe.model}
+                  {row.matchedRecipe.variantCount ? ` · ${row.matchedRecipe.variantCount} 个配方` : ""}
+                </span>
+              </TooltipTrigger>
+              <TooltipContent>
+                已关联模型库（{row.matchedRecipe.catalog}）中的模型{" "}
+                {row.matchedRecipe.displayName || row.matchedRecipe.model}
+                {row.matchedRecipe.variantCount
+                  ? `（共 ${row.matchedRecipe.variantCount} 个部署配方）`
+                  : ""}
+                ，点击右侧「部署」后可在向导中选择具体配方。
+              </TooltipContent>
+            </Tooltip>
           )}
         </div>
       ),
@@ -554,7 +571,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
           }
           toolbarLeft={
             <div className="mstore:flex mstore:items-center mstore:gap-2">
-              {canCreate && storeConfig.downloaderEnabled && (
+              {canCreate && (
                 <DropdownMenu>
                   <DropdownMenuTrigger
                     render={
@@ -566,18 +583,17 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                     }
                   />
                   <DropdownMenuContent align="end">
+                    {storeConfig.downloaderEnabled && <>
                     <DropdownMenuItem onClick={() => setAddModal({ open: true, source: "modelscope" })}>
                       从 ModelScope 下载
                     </DropdownMenuItem>
                     <DropdownMenuItem onClick={() => setAddModal({ open: true, source: "huggingface" })}>
-                      从 HuggingFace 下载
+                      从 Hugging Face 下载
                     </DropdownMenuItem>
                     <DropdownMenuSeparator />
-                    <DropdownMenuItem onClick={() => setAddModal({ open: true, source: "stage" })}>
-                      从共享存储拷贝 (stage://)
-                    </DropdownMenuItem>
-                    <DropdownMenuItem onClick={() => setAddModal({ open: true, source: "s3" })}>
-                      从对象存储拉取 (s3://)
+                    </>}
+                    <DropdownMenuItem onClick={() => setAddModal({ open: true, source: "local" })}>
+                      添加本地目录
                     </DropdownMenuItem>
                   </DropdownMenuContent>
                 </DropdownMenu>
@@ -608,7 +624,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 清除筛选
               </Button>
             ) : canCreate ? (
-              <Button onClick={() => setAddModal({ open: true, source: "modelscope" })}>
+              <Button onClick={() => setAddModal({ open: true, source: storeConfig.downloaderEnabled ? "modelscope" : "local" })}>
                 <Plus className="mstore:size-4" />
                 添加模型文件
               </Button>
@@ -654,7 +670,11 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                   </Badge>
                 ))}
               </div>
-              <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-border mstore:p-2.5 mstore:text-xs">
+              {deleteDialog.targets.every((t) => t.sourceType === "local-registered") ? (
+                <p className="mstore:text-sm mstore:text-muted-foreground">
+                  此操作仅注销外部目录记录并移除节点标签，不会删除主机上的模型文件。
+                </p>
+              ) : <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-border mstore:p-2.5 mstore:text-xs">
                 <Checkbox
                   checked={deleteDialog.deleteDisk}
                   onCheckedChange={(v) =>
@@ -667,7 +687,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                     勾选后会给节点打上 deleting 标签并清理对应权重目录；不勾选则仅取消下载/移除标签，保留已有权重文件。
                   </span>
                 </span>
-              </label>
+              </label>}
             </div>
           ) : undefined
         }

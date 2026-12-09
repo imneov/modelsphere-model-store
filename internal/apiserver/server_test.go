@@ -536,3 +536,258 @@ func TestRecipeCatalogFallbackAndLocalFiles(t *testing.T) {
 		t.Fatalf("unavailable catalog hid working catalog: %+v", got)
 	}
 }
+
+func TestLocalRegistrationLifecycle(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/models"}
+	cfg.Catalogs = nil
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList",
+	})
+	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid"}})
+	srv := New(cfg, kube, dyn, nil, nil)
+	// Preloaded catalog proves the immediately visible registration matches its display name.
+	cfg.Catalogs = []config.CatalogRef{{Name: "test", URL: "cached"}}
+	srv.catalogCache = map[string]recipeCatalogCache{"cached": {checkedAt: time.Now(), models: []recipeCatalogModel{{Name: "recipe-a", DisplayName: "Recipe A"}}}}
+	for _, localPath := range []string{"/mnt/external/old", "/models-other/recipe-a"} {
+		body, _ := json.Marshal(CreateModelFileRequest{Source: "LoCaL", LocalPath: " " + localPath + "/ ", Name: "recipe-a", Node: "node-a", TargetDir: "/ignored"})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create = %d: %s", rec.Code, rec.Body.String())
+		}
+		var created map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+			t.Fatal(err)
+		}
+		if created["fullPath"] != localPath || created["name"] != "recipe-a" || created["source"] != "local" || created["label"] != cfg.LabelPrefix+"/recipe-a=ready" {
+			t.Fatalf("unexpected response: %v", created)
+		}
+		nm, err := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		registrations, _, _ := unstructured.NestedSlice(nm.Object, "spec", "registeredPaths")
+		if len(registrations) != 1 || registrations[0].(map[string]any)["path"] != localPath {
+			t.Fatalf("registration not updated in place: %v", registrations)
+		}
+		if owners := nm.GetOwnerReferences(); len(owners) != 1 || owners[0].UID != "node-uid" || owners[0].Kind != "Node" {
+			t.Fatalf("missing Node owner: %v", owners)
+		}
+		rec = httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+		var list struct {
+			Items []ModelFileItem `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+			t.Fatal(err)
+		}
+		if len(list.Items) != 1 {
+			t.Fatalf("immediate items: %s", rec.Body.String())
+		}
+		item := list.Items[0]
+		if item.SourceType != "local-registered" || item.Source != "Local (手动添加)" || item.FullPath != localPath || item.RelPath != "recipe-a" || item.RootDir != filepath.Dir(localPath) || item.State != v1alpha1.StateReady || item.CreatedAt == "" || item.UpdatedAt == "" || item.MatchedRecipe == nil || item.MatchedRecipe.Model != "recipe-a" {
+			t.Fatalf("unexpected immediate item: %+v", item)
+		}
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/node-a/recipe-a?deleteDisk=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete = %d: %s", rec.Code, rec.Body.String())
+	}
+	node, _ := kube.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})
+	if _, found := node.Labels[cfg.LabelPrefix+"/recipe-a"]; found {
+		t.Fatalf("external path left a deletion label: %v", node.Labels)
+	}
+	nm, _ := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+	registrations, _, _ := unstructured.NestedSlice(nm.Object, "spec", "registeredPaths")
+	if len(registrations) != 0 {
+		t.Fatalf("registration remains: %v", registrations)
+	}
+	for _, action := range dyn.Actions() {
+		if action.GetResource() == v1alpha1.ModelSourceGVR && action.GetVerb() != "list" {
+			t.Fatalf("local registration touched ModelSource: %v", action)
+		}
+	}
+}
+
+func TestLocalRegistrationValidationAndDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		path, name, fallback, wantName string
+		wantStatus                     int
+	}{
+		{path: "relative/path", wantStatus: 400},
+		{path: "/", wantStatus: 400},
+		{path: "/models/..", wantStatus: 400},
+		{path: "/models/a/../b", wantStatus: 400},
+		{path: "/mnt/model", name: ".", wantStatus: 400},
+		{path: "/mnt/model", name: "/", wantStatus: 400},
+		{path: "/models/org/model", wantName: "org/model", wantStatus: 201},
+		{path: "/models-other/model", wantName: "model", wantStatus: 201},
+		{fallback: "/mnt/model", wantName: "model", wantStatus: 201},
+	} {
+		t.Run(tc.path+tc.name+tc.fallback, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.ModelDirs = []string{"/models"}
+			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+			srv := New(cfg, kube, nil, nil, nil)
+			body, _ := json.Marshal(CreateModelFileRequest{Source: "local", LocalPath: tc.path, Repo: tc.fallback, Name: tc.name, Node: "node-a"})
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
+			if rec.Code != tc.wantStatus {
+				t.Fatalf("status = %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.wantName != "" {
+				var result map[string]any
+				json.Unmarshal(rec.Body.Bytes(), &result)
+				if result["name"] != tc.wantName {
+					t.Fatalf("name = %v", result)
+				}
+			}
+		})
+	}
+	kube := kubefake.NewSimpleClientset()
+	srv := New(config.Default(), kube, nil, nil, nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", strings.NewReader(`{"source":"local","localPath":"/mnt/model","node":"missing"}`)))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("missing node accepted: %d", rec.Code)
+	}
+}
+
+func TestLocalRegistrationPreservesStatusAndOtherRegistrations(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/models"}
+	cfg.Catalogs = nil
+	nm := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": "NodeModel", "metadata": map[string]any{"name": "node-a"},
+		"spec": map[string]any{"registeredPaths": []any{
+			map[string]any{"key": "other", "name": "other", "path": "/models/other"},
+			map[string]any{"key": "model", "name": "model", "path": "/mnt/old"},
+		}},
+		"status": map[string]any{"nodeName": "node-a", "readyCount": int64(2), "models": []any{
+			map[string]any{"key": "model", "name": "model", "fullPath": "/mnt/new", "state": "ready", "source": "local"},
+			map[string]any{"key": "explicit", "name": "explicit", "fullPath": "/models/explicit", "state": "ready", "source": "local-registered"},
+		}},
+	}}
+	status, _, _ := unstructured.NestedMap(nm.Object, "status")
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm)
+	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+	srv := New(cfg, kube, dyn, nil, nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", strings.NewReader(`{"source":"local","localPath":"/mnt/new","name":"model","node":"node-a"}`)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create: %d: %s", rec.Code, rec.Body.String())
+	}
+	updated, _ := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+	gotStatus, _, _ := unstructured.NestedMap(updated.Object, "status")
+	if !reflect.DeepEqual(status, gotStatus) {
+		t.Fatalf("status changed: %v", gotStatus)
+	}
+	registrations, _, _ := unstructured.NestedSlice(updated.Object, "spec", "registeredPaths")
+	if len(registrations) != 2 || registrations[0].(map[string]any)["key"] != "other" || registrations[1].(map[string]any)["path"] != "/mnt/new" {
+		t.Fatalf("registrations changed incorrectly: %v", registrations)
+	}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+	var list struct {
+		Items []ModelFileItem `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &list); err != nil {
+		t.Fatal(err)
+	}
+	if len(list.Items) != 3 {
+		t.Fatalf("duplicate or missing rows: %+v", list.Items)
+	}
+	for _, item := range list.Items {
+		if item.SourceType != "local-registered" {
+			t.Fatalf("wrong status source: %+v", item)
+		}
+	}
+	// The last reported external path also prevents repeated delete requests from scheduling disk deletion.
+	for range 2 {
+		if err := srv.applyDelete(t.Context(), "node-a", "model", true); err != nil {
+			t.Fatal(err)
+		}
+		node, _ := kube.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})
+		if _, found := node.Labels[cfg.LabelPrefix+"/model"]; found {
+			t.Fatalf("external status scheduled deletion: %v", node.Labels)
+		}
+	}
+	updated, _ = dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+	registrations, _, _ = unstructured.NestedSlice(updated.Object, "spec", "registeredPaths")
+	if len(registrations) != 1 || registrations[0].(map[string]any)["key"] != "other" {
+		t.Fatalf("other registration removed: %v", registrations)
+	}
+}
+
+func TestLocalRegistrationDeleteProtectsAliases(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, wantState string
+		lingeringStatus      bool
+	}{
+		{name: "alias without status", key: "alias"},
+		{name: "alias with lingering status", key: "alias", lingeringStatus: true},
+		{name: "matching key can delete", key: "actual", wantState: "deleting"},
+		{name: "matching status key can delete", key: "actual", wantState: "deleting", lingeringStatus: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.ModelDirs = []string{"/models"}
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+				v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList",
+			})
+			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+			srv := New(cfg, kube, dyn, nil, nil)
+			body, err := json.Marshal(CreateModelFileRequest{Source: "local", LocalPath: "/models/actual", Name: tc.key, Node: "node-a"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
+			if rec.Code != http.StatusCreated {
+				t.Fatalf("register = %d: %s", rec.Code, rec.Body.String())
+			}
+			if tc.lingeringStatus {
+				nm, err := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				nm.Object["status"] = map[string]any{"models": []any{map[string]any{"key": tc.key, "fullPath": "/models/actual", "state": "ready"}}}
+				if _, err := dyn.Resource(v1alpha1.NodeModelGVR).UpdateStatus(t.Context(), nm, metav1.UpdateOptions{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			attempts := 1
+			if tc.lingeringStatus {
+				attempts = 2
+			}
+			for range attempts {
+				rec = httptest.NewRecorder()
+				srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/node-a/"+tc.key+"?deleteDisk=true", nil))
+				if rec.Code != http.StatusOK {
+					t.Fatalf("delete = %d: %s", rec.Code, rec.Body.String())
+				}
+				node, err := kube.CoreV1().Nodes().Get(t.Context(), "node-a", metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				value, found := node.Labels[cfg.LabelPrefix+"/"+tc.key]
+				if value != tc.wantState || (tc.wantState == "" && found) {
+					t.Fatalf("deletion label = %q (found %v), want %q", value, found, tc.wantState)
+				}
+			}
+			nm, err := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			model, err := v1alpha1.NodeModelFromUnstructured(nm)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(model.Spec.RegisteredPaths) != 0 {
+				t.Fatalf("registration remains: %+v", model.Spec.RegisteredPaths)
+			}
+		})
+	}
+}

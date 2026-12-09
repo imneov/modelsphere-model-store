@@ -57,6 +57,28 @@ func New(cfg *config.Config, logger *slog.Logger) *Scanner {
 	}
 }
 
+// ScanExternalPath inspects an explicitly registered host directory, preserving
+// host paths in the observation even when accessed through a host-root mount.
+func (s *Scanner) ScanExternalPath(hostPath, key, name string) (DiskModel, bool) {
+	inspectPath := hostPath
+	info, err := os.Stat(inspectPath)
+	if err != nil && s.cfg.HostRootPath != "" {
+		inspectPath = filepath.Join(s.cfg.HostRootPath, hostPath)
+		info, err = os.Stat(inspectPath)
+	}
+	if err != nil || !info.IsDir() {
+		return DiskModel{}, false
+	}
+	check := CheckCompleteness(inspectPath, s.cfg.Completeness, s.nowFn())
+	return DiskModel{
+		Key: key, Name: name, RelPath: name,
+		RootDir: filepath.Dir(hostPath), FullPath: hostPath,
+		State: check.State, Format: check.Format,
+		SizeBytes: check.SizeBytes, FileCount: check.FileCount,
+		LastModified: check.LastModified, Message: check.Message,
+	}, true
+}
+
 // Scan inspects all configured modelDirs and returns a fresh Snapshot.
 func (s *Scanner) Scan() Snapshot {
 	now := s.nowFn()

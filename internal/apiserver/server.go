@@ -56,14 +56,16 @@ type NodeSummary struct {
 }
 
 type RecipeRef struct {
-	Catalog     string `json:"catalog"`
-	Model       string `json:"model"`
-	DisplayName string `json:"displayName"`
+	Catalog      string `json:"catalog"`
+	Model        string `json:"model"`
+	DisplayName  string `json:"displayName"`
+	VariantCount int    `json:"variantCount,omitempty"`
 }
 
 type recipeCatalogModel struct {
-	Name        string `json:"name"`
-	DisplayName string `json:"displayName"`
+	Name        string            `json:"name"`
+	DisplayName string            `json:"displayName"`
+	Variants    []json.RawMessage `json:"variants"`
 	Source      struct {
 		HF string `json:"hf"`
 		MS string `json:"ms"`
@@ -103,6 +105,8 @@ type ModelFileItem struct {
 }
 
 type CreateModelFileRequest struct {
+	LocalPath    string   `json:"localPath"`
+	Name         string   `json:"name"`
 	Source       string   `json:"source"`       // "modelscope" | "huggingface" | "stage" | "s3" | "local"
 	Repo         string   `json:"repo"`         // e.g. "Qwen/Qwen2.5-32B-Instruct" or "/mnt/nfs/models/qwen32"
 	URI          string   `json:"uri"`          // Optional explicit URI overriding source+repo
@@ -227,9 +231,18 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 
 		seenKeys := make(map[string]struct{})
 		if nm, ok := nmByNode[n.Name]; ok {
+			registered := make(map[string]v1alpha1.RegisteredLocalPath, len(nm.Spec.RegisteredPaths))
+			for _, rp := range nm.Spec.RegisteredPaths {
+				registered[rp.Key] = rp
+			}
 			for _, entry := range nm.Status.Models {
 				seenKeys[entry.Key] = struct{}{}
 				srcDisplay, srcType := formatSource(entry.Source, msByKey[entry.Key])
+				if rp, exists := registered[entry.Key]; exists {
+					if _, _, inside := s.configuredLocalPath(rp.Path); !inside {
+						srcDisplay, srcType = "Local (手动添加)", "local-registered"
+					}
+				}
 				item := ModelFileItem{
 					ID:              n.Name + "/" + entry.Key,
 					Key:             entry.Key,
@@ -260,6 +273,23 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 				}
 				if entry.UpdatedAt != nil {
 					item.UpdatedAt = entry.UpdatedAt.UTC().Format(time.RFC3339)
+				}
+				items = append(items, item)
+			}
+			for _, rp := range nm.Spec.RegisteredPaths {
+				if _, exists := seenKeys[rp.Key]; exists {
+					continue
+				}
+				seenKeys[rp.Key] = struct{}{}
+				item := ModelFileItem{
+					ID: n.Name + "/" + rp.Key, Key: rp.Key, Name: rp.Name,
+					Source: "Local (手动添加)", SourceType: "local-registered", Node: n.Name, State: v1alpha1.StateReady,
+					RelPath: rp.Name, RootDir: filepath.Dir(rp.Path), FullPath: rp.Path,
+					MatchedRecipe: matchRecipe(recipes, rp.Name, rp.Name, ""),
+				}
+				if rp.AddedAt != nil {
+					item.CreatedAt = rp.AddedAt.UTC().Format(time.RFC3339)
+					item.UpdatedAt = item.CreatedAt
 				}
 				items = append(items, item)
 			}
@@ -348,6 +378,60 @@ func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
 	targetNodes = dedupeStrings(targetNodes)
 	if len(targetNodes) == 0 {
 		writeError(w, http.StatusBadRequest, "at least one target node is required")
+		return
+	}
+
+	if strings.EqualFold(strings.TrimSpace(req.Source), "local") {
+		localPath := strings.TrimSpace(firstNonEmpty(req.LocalPath, req.Repo))
+		if !filepath.IsAbs(localPath) {
+			writeError(w, http.StatusBadRequest, "localPath must be an absolute path")
+			return
+		}
+		for _, segment := range strings.Split(localPath, "/") {
+			if segment == ".." {
+				writeError(w, http.StatusBadRequest, "localPath must not contain .. segments")
+				return
+			}
+		}
+		localPath = filepath.Clean(localPath)
+		if localPath == "/" {
+			writeError(w, http.StatusBadRequest, "localPath must not be the filesystem root")
+			return
+		}
+		name := strings.TrimSpace(firstNonEmpty(req.Name, req.TargetSubdir))
+		if name == "" {
+			name = filepath.Base(localPath)
+			if rel, _, inside := s.configuredLocalPath(localPath); inside && rel != "." {
+				name = rel
+			}
+		}
+		name = labelkey.CleanRelPath(name)
+		key := labelkey.Encode(name)
+		if name == "" || key == "" {
+			writeError(w, http.StatusBadRequest, "could not derive valid name and label key")
+			return
+		}
+		for _, nodeName := range targetNodes {
+			node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
+			if err != nil {
+				writeError(w, http.StatusBadGateway, fmt.Sprintf("get node %q: %v", nodeName, err))
+				return
+			}
+			if s.dynClient != nil {
+				if err := s.upsertLocalRegistration(ctx, node, key, name, localPath); err != nil {
+					writeError(w, http.StatusBadGateway, fmt.Sprintf("register local path on %q: %v", nodeName, err))
+					return
+				}
+			}
+			if err := s.patchNodeLabel(ctx, nodeName, labelkey.FullKey(s.cfg.LabelPrefix, key), string(v1alpha1.StateReady)); err != nil {
+				writeError(w, http.StatusBadGateway, fmt.Sprintf("label node %q: %v", nodeName, err))
+				return
+			}
+		}
+		writeJSON(w, http.StatusCreated, map[string]any{
+			"key": key, "label": labelkey.FullKey(s.cfg.LabelPrefix, key) + "=ready",
+			"source": "local", "fullPath": localPath, "name": name, "nodes": targetNodes,
+		})
 		return
 	}
 
@@ -489,11 +573,113 @@ func (s *Server) handleHubReadme(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDisk bool) error {
+	if s.dynClient != nil {
+		res := s.dynClient.Resource(v1alpha1.NodeModelGVR)
+		nm, err := res.Get(ctx, nodeName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err == nil {
+			model, err := v1alpha1.NodeModelFromUnstructured(nm)
+			if err != nil {
+				return err
+			}
+			// Aliases must never turn into deletion of a different directory: the
+			// downloader resolves deletion labels using the configured relative path.
+			for _, entry := range model.Status.Models {
+				if entry.Key == key && entry.FullPath != "" {
+					if rel, _, inside := s.configuredLocalPath(entry.FullPath); !inside || labelkey.Encode(rel) != key {
+						deleteDisk = false
+					}
+				}
+			}
+			kept := make([]v1alpha1.RegisteredLocalPath, 0, len(model.Spec.RegisteredPaths))
+			for _, rp := range model.Spec.RegisteredPaths {
+				if rp.Key != key {
+					kept = append(kept, rp)
+					continue
+				}
+				if rel, _, inside := s.configuredLocalPath(rp.Path); !inside || labelkey.Encode(rel) != key {
+					deleteDisk = false
+				}
+			}
+			if len(kept) != len(model.Spec.RegisteredPaths) {
+				model.Spec.RegisteredPaths = kept
+				converted, err := model.ToUnstructured()
+				if err != nil {
+					return err
+				}
+				nm.Object["spec"] = converted.Object["spec"]
+				if _, err := res.Update(ctx, nm, metav1.UpdateOptions{}); err != nil {
+					return err
+				}
+			}
+		}
+	}
 	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
 	if deleteDisk {
 		return s.patchNodeLabel(ctx, nodeName, fullKey, string(v1alpha1.StateDeleting))
 	}
 	return s.removeNodeLabel(ctx, nodeName, fullKey)
+}
+
+// configuredLocalPath uses path components, so /models-other is not inside /models.
+func (s *Server) configuredLocalPath(localPath string) (rel, root string, inside bool) {
+	for _, dir := range s.cfg.ModelDirs {
+		cleanRoot := filepath.Clean(dir)
+		candidate, err := filepath.Rel(cleanRoot, filepath.Clean(localPath))
+		if err != nil || candidate == ".." || strings.HasPrefix(candidate, ".."+string(filepath.Separator)) {
+			continue
+		}
+		if !inside || len(cleanRoot) > len(root) {
+			rel, root, inside = candidate, cleanRoot, true
+		}
+	}
+	return
+}
+
+func (s *Server) upsertLocalRegistration(ctx context.Context, node *corev1.Node, key, name, localPath string) error {
+	res := s.dynClient.Resource(v1alpha1.NodeModelGVR)
+	nm, err := res.Get(ctx, node.Name, metav1.GetOptions{})
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	create := apierrors.IsNotFound(err)
+	if create {
+		nm = &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": "NodeModel",
+			"metadata": map[string]any{"name": node.Name},
+		}}
+		nm.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: node.UID}})
+	}
+	model, err := v1alpha1.NodeModelFromUnstructured(nm)
+	if err != nil {
+		return err
+	}
+	now := metav1.Now()
+	registration := v1alpha1.RegisteredLocalPath{Key: key, Name: name, Path: localPath, AddedAt: &now}
+	found := false
+	for i, rp := range model.Spec.RegisteredPaths {
+		if rp.Key == key {
+			model.Spec.RegisteredPaths[i] = registration
+			found = true
+			break
+		}
+	}
+	if !found {
+		model.Spec.RegisteredPaths = append(model.Spec.RegisteredPaths, registration)
+	}
+	converted, err := model.ToUnstructured()
+	if err != nil {
+		return err
+	}
+	nm.Object["spec"] = converted.Object["spec"]
+	if create {
+		_, err = res.Create(ctx, nm, metav1.CreateOptions{})
+	} else {
+		_, err = res.Update(ctx, nm, metav1.UpdateOptions{})
+	}
+	return err
 }
 
 func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targetDir, subdir string, sizeBytes int64) error {
@@ -701,6 +887,8 @@ func formatSource(raw string, ms *v1alpha1.ModelSource) (display string, sourceT
 		uri = ms.Spec.URI
 	}
 	switch {
+	case uri == "local-registered":
+		return "Local (手动添加)", "local-registered"
 	case strings.HasPrefix(uri, "ms://"):
 		return "ModelScope/" + strings.TrimPrefix(uri, "ms://"), "modelscope"
 	case strings.HasPrefix(uri, "hf://"):
@@ -908,7 +1096,15 @@ func (s *Server) loadRecipeCatalogs(ctx context.Context) []recipeCandidate {
 			if strings.TrimSpace(model.Name) == "" {
 				continue
 			}
-			recipes = append(recipes, recipeCandidate{ref: RecipeRef{Catalog: catalog.Name, Model: model.Name, DisplayName: model.DisplayName}, model: model})
+			recipes = append(recipes, recipeCandidate{
+				ref: RecipeRef{
+					Catalog:      catalog.Name,
+					Model:        model.Name,
+					DisplayName:  model.DisplayName,
+					VariantCount: len(model.Variants),
+				},
+				model: model,
+			})
 		}
 	}
 	return recipes

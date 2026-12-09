@@ -59,3 +59,285 @@
   padding: 0;
   background: transparent;
 }
+
+.mstore-sheet {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  background: var(--card);
+  color: var(--card-foreground);
+}
+
+.mstore-sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 1rem;
+  min-height: 60px;
+  padding: 0.875rem 3.5rem 0.875rem 1.5rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+
+.mstore-source-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.125rem;
+  padding: 0.25rem;
+  border-radius: 9999px;
+  background: var(--muted);
+}
+
+.mstore-source-tab {
+  padding: 0.375rem 0.75rem;
+  border-radius: 9999px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.mstore-source-tab:hover:not(:disabled) {
+  color: var(--foreground);
+}
+.mstore-source-tab[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px #0000000d;
+}
+.mstore-source-tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.mstore-sheet-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface-page, var(--muted));
+  padding: 1.25rem 1.5rem;
+}
+
+.mstore-sheet-body[data-fill="true"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mstore-grid-3 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  flex: 1 1 0%;
+  min-height: 0;
+  align-items: stretch;
+}
+.mstore-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.mstore-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.mstore-col > header {
+  flex-shrink: 0;
+}
+.mstore-sheet-card-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden;
+}
+.mstore-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+  flex: 1 1 0%;
+  overflow-y: auto;
+  padding: 0.875rem;
+}
+.mstore-model-readme {
+  min-height: 0;
+  flex: 1 1 0%;
+  overflow: auto;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+.mstore-target-content {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.mstore-choice-card {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 100%;
+  gap: 0.375rem;
+  padding: 0.875rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--card);
+  text-align: left;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+  cursor: pointer;
+}
+.mstore-choice-card:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--primary) 45%, var(--border));
+}
+.mstore-choice-card[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--primary) 6%, var(--card));
+}
+
+.mstore-config-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  font-size: 0.75rem;
+}
+.mstore-config-preview > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.mstore-config-preview > div:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.mstore-config-preview dt {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.mstore-config-preview dd {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.mstore-target-preview {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--background);
+}
+.mstore-target-preview dd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.mstore-sheet-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 1rem;
+  min-height: 68px;
+  padding: 1rem 1.5rem;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+.mstore-sheet [data-slot="tooltip-trigger"] {
+  padding: 3px;
+  margin: -3px;
+}
+
+@media (min-width: 900px) {
+  .mstore-grid-2 {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+}
+@media (min-width: 1024px) {
+  .mstore-grid-3 {
+    grid-template-columns: minmax(270px, 320px) minmax(0, 1fr) minmax(
+        290px,
+        330px
+      );
+  }
+}
+@media (max-width: 1023px) {
+  /* The Console sidebar is hidden on small screens; let its full Sheet fill the viewport. */
+  .mstore-sheet { --sidebar-width: 0px; }
+  .mstore-sheet-body[data-fill="true"] {
+    display: block;
+    overflow-y: auto;
+  }
+  .mstore-grid-3 {
+    min-height: auto;
+  }
+  .mstore-sheet-card-content {
+    flex: none;
+    overflow: visible;
+  }
+  .mstore-model-list {
+    flex: none;
+    max-height: 400px;
+  }
+  .mstore-model-readme {
+    flex: none;
+    max-height: 480px;
+  }
+  .mstore-target-content {
+    overflow: visible;
+  }
+}
+@media (max-width: 640px) {
+  .mstore-sheet-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+  .mstore-sheet-body {
+    padding: 1rem;
+  }
+  .mstore-source-tabs {
+    border-radius: 0.75rem;
+  }
+}
+
+.mstore-readme table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.75rem 0;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+.mstore-readme th,
+.mstore-readme td {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.mstore-readme th {
+  background: var(--muted);
+  font-weight: 600;
+}
+.mstore-readme blockquote {
+  margin: 0.75rem 0;
+  padding: 0.25rem 1rem;
+  border-left: 3px solid var(--border);
+  color: var(--muted-foreground);
+}
+.mstore-readme hr {
+  margin: 1rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}

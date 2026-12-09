@@ -6,7 +6,7 @@ export type ModelState =
   | "failed"
   | "deleting";
 
-export type SourceProvider = "modelscope" | "huggingface" | "stage" | "s3";
+export type SourceProvider = "modelscope" | "huggingface" | "local";
 
 export interface DiskStatus {
   path: string;
@@ -28,6 +28,7 @@ export interface RecipeRef {
   catalog: string;
   model: string;
   displayName?: string;
+  variantCount?: number;
 }
 
 export interface ModelFileItem {
@@ -95,11 +96,13 @@ export interface StoreConfig {
 
 export interface CreateModelFileRequest {
   source: SourceProvider;
-  repo: string;
+  repo?: string;
+  localPath?: string;
+  name?: string;
   revision?: string;
   nodes: string[];
-  targetDir: string;
-  targetSubdir: string;
+  targetDir?: string;
+  targetSubdir?: string;
   sizeBytes?: number;
 }
 

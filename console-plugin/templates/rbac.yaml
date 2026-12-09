@@ -20,7 +20,7 @@ rules:
     verbs: ["get", "list", "patch"]
   - apiGroups: ["model.modelsphere.dev"]
     resources: ["nodemodels"]
-    verbs: ["get", "list"]
+    verbs: ["get", "list", "create", "update", "patch"]
   - apiGroups: ["model.modelsphere.dev"]
     resources: ["modelsources"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]

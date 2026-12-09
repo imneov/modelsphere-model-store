@@ -22,6 +22,10 @@ type Config struct {
 	// simple ConfigMaps with `modelDir: /data/model`).
 	ModelDir string `yaml:"modelDir,omitempty"`
 
+	// HostRootPath optionally exposes the host filesystem for inspecting registered paths.
+	// Reported model paths remain host paths, without this container mount prefix.
+	HostRootPath string `yaml:"hostRootPath,omitempty"`
+
 	// LabelPrefix is the prefix for node labels (default: "model.modelsphere.dev").
 	LabelPrefix string `yaml:"labelPrefix,omitempty"`
 

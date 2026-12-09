@@ -7,7 +7,7 @@ import type {
   NodeSummary,
   StoreConfig,
 } from "../src/api";
-import { previewLabelKey } from "../src/api";
+import { previewLabelKey, suggestSubdir } from "../src/api";
 
 const DEMO_CONFIG: StoreConfig = {
   modelDirs: ["/data/model", "/mnt/disk0/models"],
@@ -95,7 +95,21 @@ const DEMO_HUB_MODELS: HubModel[] = [
 ];
 
 const DEMO_READMES: Record<string, string> = {
-  "XingChen-AGI/Xing4.1-Preview": `# Xing4.1-Preview
+  "XingChen-AGI/Xing4.1-Preview": `---
+language: en
+license: apache-2.0
+---
+<!-- Model card header -->
+<div align="center"><h1>Xing4.1-Preview</h1></div>
+<p align="right"><strong>Model card</strong> · <a href="https://modelscope.cn/models/XingChen-AGI/Xing4.1-Preview">中文</a></p>
+
+> Local weights support node-pinned deployment.
+
+| Parameters | Context |
+| --- | --- |
+| 285B total / 17B active | 1M tokens |
+
+---
 
 Advancing Frontier Agentic Models on Domestic Chips and Frameworks.
 
@@ -170,7 +184,7 @@ let demoItems: ModelFileItem[] = [
 ];
 
 export const demoApi: ModelStoreApi = {
-  getConfig: async () => DEMO_CONFIG,
+  getConfig: async () => ({ ...DEMO_CONFIG, downloaderEnabled: new URLSearchParams(window.location.search).get("downloader") !== "off" }),
   listNodes: async () => DEMO_NODES,
   listModelFiles: async () => {
     // Advance simulated downloading progress gently on each poll.
@@ -185,30 +199,31 @@ export const demoApi: ModelStoreApi = {
     return [...demoItems];
   },
   createModelFile: async (req: CreateModelFileRequest) => {
-    const key = previewLabelKey(req.targetSubdir);
-    const providerLabel =
-      req.source === "modelscope" ? "ModelScope"
-        : req.source === "huggingface" ? "HuggingFace"
-          : req.source === "stage" ? "Stage" : "S3";
+    const local = req.source === "local";
+    const name = local ? req.name || suggestSubdir(req.localPath || "") : req.targetSubdir || "";
+    const rootDir = local ? "" : req.targetDir || "";
+    const fullPath = local ? req.localPath || "" : `${rootDir}/${name}`;
+    const key = previewLabelKey(name);
+    const providerLabel = req.source === "modelscope" ? "ModelScope" : "Hugging Face";
     for (const node of req.nodes) {
       const id = `${node}/${key}`;
       demoItems = [
         {
           id,
           key,
-          name: req.targetSubdir,
-          source: `${providerLabel}/${req.repo}`,
-          sourceType: req.source,
+          name,
+          source: local ? "Local (手动添加)" : `${providerLabel}/${req.repo}`,
+          sourceType: local ? "local-registered" : req.source,
           node,
-          state: "downloading",
-          relPath: req.targetSubdir,
-          rootDir: req.targetDir,
-          fullPath: `${req.targetDir}/${req.targetSubdir}`,
+          state: local ? "ready" : "downloading",
+          relPath: name,
+          rootDir,
+          fullPath,
           sizeBytes: 0,
-          downloadedBytes: Math.round((req.sizeBytes || 20_000_000_000) * 0.08),
-          expectedBytes: req.sizeBytes || 20_000_000_000,
+          downloadedBytes: local ? 0 : Math.round((req.sizeBytes || 20_000_000_000) * 0.08),
+          expectedBytes: local ? 0 : req.sizeBytes || 20_000_000_000,
           fileCount: 0,
-          message: `downloading into ${req.targetDir}/.staging/${req.targetSubdir}`,
+          message: local ? "外部目录已注册（演示）" : `downloading into ${rootDir}/.staging/${name}`,
           createdAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         },
@@ -231,7 +246,7 @@ export const demoApi: ModelStoreApi = {
   searchHub: async ({ source, q, quant }) => {
     const needle = (q || "").trim().toLowerCase();
     const quantNeedle = quant && quant !== "all" ? quant.toLowerCase() : "";
-    const filtered = DEMO_HUB_MODELS.map((m) => ({ ...m, source })).filter((m) => {
+    const filtered = DEMO_HUB_MODELS.map((m) => ({ ...m, source, url: source === "huggingface" ? `https://huggingface.co/${m.id}` : m.url })).filter((m) => {
       const hay = `${m.id} ${m.architecture || ""} ${m.task || ""}`.toLowerCase();
       if (needle && !hay.includes(needle)) return false;
       if (quantNeedle && !hay.includes(quantNeedle)) return false;

@@ -45,6 +45,24 @@ spec:
               type: string
             metadata:
               type: object
+            spec:
+              type: object
+              properties:
+                registeredPaths:
+                  type: array
+                  items:
+                    type: object
+                    required: [key, name, path]
+                    properties:
+                      key:
+                        type: string
+                      name:
+                        type: string
+                      path:
+                        type: string
+                      addedAt:
+                        type: string
+                        format: date-time
             status:
               type: object
               properties:

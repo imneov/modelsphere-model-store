@@ -9,27 +9,29 @@ import {
   Heart,
   Search,
   Sparkles,
-  X,
 } from "lucide-react";
 import {
   Alert,
   AlertDescription,
   Badge,
   Button,
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
   Input,
   Label,
   LoadingBlock,
+  SectionCard,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Sheet,
+  SheetCancelButton,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
   Tooltip,
   TooltipContent,
+  TooltipProvider,
   TooltipTrigger,
 } from "@modelsphere/ui";
 import {
@@ -57,27 +59,16 @@ interface AddModelFileModalProps {
   onCreated: () => void;
 }
 
-const QUANT_OPTIONS = [
-  { value: "all", label: "全部量化" },
-  { value: "GGUF", label: "GGUF" },
-  { value: "FP8", label: "FP8" },
-  { value: "W8A8", label: "W8A8" },
-  { value: "W4A8", label: "W4A8" },
-  { value: "AWQ", label: "AWQ" },
-  { value: "GPTQ", label: "GPTQ" },
-];
-
+const QUANT_OPTIONS = ["all", "GGUF", "FP8", "W8A8", "W4A8", "AWQ", "GPTQ"];
 const SORT_OPTIONS = [
   { value: "trending", label: "趋势" },
   { value: "downloads", label: "下载最多" },
   { value: "likes", label: "点赞最多" },
 ];
-
 const SOURCE_OPTIONS: Array<{ value: SourceProvider; label: string }> = [
   { value: "modelscope", label: "ModelScope" },
-  { value: "huggingface", label: "HuggingFace" },
-  { value: "stage", label: "共享存储 (stage://)" },
-  { value: "s3", label: "对象存储 (s3://)" },
+  { value: "huggingface", label: "Hugging Face" },
+  { value: "local", label: "本地目录" },
 ];
 
 export function AddModelFileModal({
@@ -89,67 +80,90 @@ export function AddModelFileModal({
   onClose,
   onCreated,
 }: AddModelFileModalProps) {
-  const [source, setSource] = useState<SourceProvider>(initialSource);
+  const [source, setSource] = useState<SourceProvider>(
+    storeConfig.downloaderEnabled ? initialSource : "local",
+  );
   const [query, setQuery] = useState("");
   const [debouncedQuery, setDebouncedQuery] = useState("");
   const [sortBy, setSortBy] = useState("trending");
   const [quant, setQuant] = useState("all");
   const [page, setPage] = useState(1);
-
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchError, setSearchError] = useState("");
   const [models, setModels] = useState<HubModel[]>([]);
   const [totalModels, setTotalModels] = useState(0);
   const [selectedModel, setSelectedModel] = useState<HubModel | null>(null);
-
   const [readmeLoading, setReadmeLoading] = useState(false);
   const [readmeData, setReadmeData] = useState<HubReadmeResponse | null>(null);
-
-  // Target placement form (right pane)
   const [customRepo, setCustomRepo] = useState("");
   const [selectedNode, setSelectedNode] = useState(nodes[0]?.name ?? "");
-  const [targetDir, setTargetDir] = useState(storeConfig.modelDirs[0] ?? "/data/model");
+  const [targetDir, setTargetDir] = useState(storeConfig.modelDirs[0] ?? "");
   const [targetSubdir, setTargetSubdir] = useState("");
   const [subdirTouched, setSubdirTouched] = useState(false);
+  const [localPath, setLocalPath] = useState("");
+  const [localName, setLocalName] = useState("");
+  const [nameTouched, setNameTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
-
   const searchInputRef = useRef<HTMLInputElement>(null);
   const isHubSource = source === "modelscope" || source === "huggingface";
 
   useEffect(() => {
     if (open) {
-      setSource(initialSource);
+      setSource(storeConfig.downloaderEnabled ? initialSource : "local");
       setSubmitError("");
+      setLocalPath("");
+      setLocalName("");
+      setNameTouched(false);
+      setSelectedModel(null);
+      setReadmeData(null);
+      setModels([]);
+      setTotalModels(0);
+      setSearchError("");
+      setCustomRepo("");
+      setTargetSubdir("");
+      setSubdirTouched(false);
     }
-  }, [open, initialSource]);
+  }, [open, initialSource, storeConfig.downloaderEnabled]);
 
   useEffect(() => {
     setSelectedNode((current) =>
-      nodes.some((node) => node.name === current) ? current : (nodes[0]?.name ?? ""),
+      nodes.some((node) => node.name === current)
+        ? current
+        : (nodes[0]?.name ?? ""),
     );
   }, [nodes]);
 
+  const currentNode = nodes.find((node) => node.name === selectedNode);
+  const rootDirs = currentNode?.modelDirs.length
+    ? currentNode.modelDirs
+    : storeConfig.modelDirs;
   useEffect(() => {
-    if (storeConfig.modelDirs.length > 0) {
-      setTargetDir((current) =>
-        storeConfig.modelDirs.includes(current) ? current : storeConfig.modelDirs[0],
-      );
-    }
-  }, [storeConfig.modelDirs]);
+    setTargetDir((current) =>
+      rootDirs.includes(current) ? current : (rootDirs[0] ?? ""),
+    );
+  }, [rootDirs]);
 
-  // Press "/" to focus the search box (matches GPUStack shortcut hint).
   useEffect(() => {
-    if (!open || !isHubSource) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "/" && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
-        e.preventDefault();
+    if (!open || !isHubSource || !storeConfig.downloaderEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        event.key === "/" &&
+        !["INPUT", "TEXTAREA", "SELECT"].includes(
+          document.activeElement?.tagName ?? "",
+        ) &&
+        !(
+          document.activeElement instanceof HTMLElement &&
+          document.activeElement.isContentEditable
+        )
+      ) {
+        event.preventDefault();
         searchInputRef.current?.focus();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, isHubSource]);
+  }, [open, isHubSource, storeConfig.downloaderEnabled]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -159,9 +173,13 @@ export function AddModelFileModal({
     return () => clearTimeout(timer);
   }, [query]);
 
-  // Search ModelScope / HuggingFace when modal is open and hub source is selected.
   useEffect(() => {
-    if (!open || !isHubSource) return;
+    if (
+      !open ||
+      !storeConfig.downloaderEnabled ||
+      (source !== "modelscope" && source !== "huggingface")
+    )
+      return;
     const ctrl = new AbortController();
     setSearchLoading(true);
     setSearchError("");
@@ -174,30 +192,45 @@ export function AddModelFileModal({
         if (ctrl.signal.aborted) return;
         setModels(res.items);
         setTotalModels(res.total);
-        if (res.items.length > 0) {
-          setSelectedModel((prev) =>
-            prev && res.items.some((m) => m.id === prev.id) ? prev : res.items[0],
-          );
-        } else {
-          setSelectedModel(null);
-        }
+        setSelectedModel(
+          (previous) =>
+            res.items.find((model) => model.id === previous?.id) ??
+            res.items[0] ??
+            null,
+        );
       })
-      .catch((err: unknown) => {
+      .catch((error: unknown) => {
         if (ctrl.signal.aborted) return;
-        setSearchError(err instanceof Error ? err.message : "搜索模型失败");
+        setModels([]);
+        setTotalModels(0);
+        setSelectedModel(null);
+        setSearchError(error instanceof Error ? error.message : "搜索模型失败");
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setSearchLoading(false);
       });
     return () => ctrl.abort();
-  }, [open, isHubSource, source, debouncedQuery, sortBy, quant, page, api]);
+  }, [
+    open,
+    storeConfig.downloaderEnabled,
+    source,
+    debouncedQuery,
+    sortBy,
+    quant,
+    page,
+    api,
+  ]);
 
-  // Fetch README for currently selected model.
   useEffect(() => {
-    if (!open || !isHubSource || !selectedModel) {
-      setReadmeData(null);
+    setReadmeData(null);
+    setReadmeLoading(false);
+    if (
+      !open ||
+      !storeConfig.downloaderEnabled ||
+      (source !== "modelscope" && source !== "huggingface") ||
+      !selectedModel
+    )
       return;
-    }
     const ctrl = new AbortController();
     setReadmeLoading(true);
     api
@@ -212,425 +245,609 @@ export function AddModelFileModal({
         if (!ctrl.signal.aborted) setReadmeLoading(false);
       });
     return () => ctrl.abort();
-  }, [open, isHubSource, source, selectedModel?.id, api]);
+  }, [open, storeConfig.downloaderEnabled, source, selectedModel?.id, api]);
 
-  // Auto-fill targetSubdir from selected repo unless user manually edited it.
-  const activeRepo = isHubSource ? (selectedModel?.id ?? customRepo) : customRepo;
+  const activeRepo = selectedModel?.id ?? customRepo;
   useEffect(() => {
-    if (!subdirTouched && activeRepo) {
-      setTargetSubdir(suggestSubdir(activeRepo));
-    }
+    if (!subdirTouched) setTargetSubdir(suggestSubdir(activeRepo));
   }, [activeRepo, subdirTouched]);
 
-  const currentNodeObj = nodes.find((n) => n.name === selectedNode);
-  const currentDisk = currentNodeObj?.disks?.find((d) => d.path === targetDir) ?? currentNodeObj?.disks?.[0];
+  const currentDisk =
+    currentNode?.disks?.find((disk) => disk.path === targetDir) ??
+    currentNode?.disks?.[0];
   const totalPages = Math.max(1, Math.ceil(totalModels / 15));
-  const computedLabelKey = previewLabelKey(targetSubdir);
-  const stagingPathPreview = `${targetDir.replace(/\/+$/, "")}/${storeConfig.stagingDirName || ".staging"}/${targetSubdir || "<subdir>"}`;
-  const finalPathPreview = `${targetDir.replace(/\/+$/, "")}/${targetSubdir || "<subdir>"}`;
+  const finalPath = `${targetDir.replace(/\/+$/, "")}/${targetSubdir || "<目录名>"}`;
+  const stagingPath = `${targetDir.replace(/\/+$/, "")}/${storeConfig.stagingDirName || ".staging"}/${targetSubdir || "<目录名>"}`;
+  const cleanLocalPath =
+    localPath.trim().replace(/\/+$/, "") ||
+    (localPath.trim().startsWith("/") ? "/" : "");
+  const localModelName = localName.trim() || suggestSubdir(cleanLocalPath);
+  const scanDirs = rootDirs;
+  const inScanDirs =
+    cleanLocalPath.startsWith("/") &&
+    scanDirs.some((dir) => {
+      const root = dir.replace(/\/+$/, "");
+      return cleanLocalPath === root || cleanLocalPath.startsWith(`${root}/`);
+    });
 
   const handleSave = async () => {
-    if (!activeRepo.trim()) {
-      setSubmitError(isHubSource ? "请先选择或输入模型仓库" : "请输入源路径或 S3 地址");
-      return;
-    }
     if (!selectedNode) {
       setSubmitError("请选择目标节点");
       return;
     }
-    if (!targetSubdir.trim()) {
-      setSubmitError("请填写目标本地目录名");
-      return;
+    if (source === "local") {
+      if (!localPath.trim().startsWith("/")) {
+        setSubmitError("请输入以 / 开头的绝对目录路径");
+        return;
+      }
+    } else {
+      if (!storeConfig.downloaderEnabled) {
+        setSubmitError("当前未启用下载器，请添加本地目录");
+        return;
+      }
+      if (!targetDir) {
+        setSubmitError("当前节点未配置模型根目录");
+        return;
+      }
+      if (!activeRepo.trim()) {
+        setSubmitError("请先选择或输入模型仓库");
+        return;
+      }
+      if (!targetSubdir.trim()) {
+        setSubmitError("请填写目标本地目录名");
+        return;
+      }
     }
-
     setSubmitting(true);
     setSubmitError("");
-    try {
-      await api.createModelFile({
-        source,
-        repo: activeRepo.trim(),
-        nodes: [selectedNode],
-        targetDir,
-        targetSubdir: targetSubdir.trim(),
-        sizeBytes: selectedModel?.sizeBytes,
-      });
-      onCreated();
-      onClose();
-    } catch (err: unknown) {
-      setSubmitError(err instanceof Error ? err.message : "提交下载任务失败");
-    } finally {
-      setSubmitting(false);
-    }
+    await api
+      .createModelFile(
+        source === "local"
+          ? {
+              source,
+              nodes: [selectedNode],
+              localPath: cleanLocalPath,
+              ...(localModelName ? { name: localModelName } : {}),
+            }
+          : {
+              source,
+              repo: activeRepo.trim(),
+              nodes: [selectedNode],
+              targetDir,
+              targetSubdir: targetSubdir.trim(),
+              sizeBytes: selectedModel?.sizeBytes,
+            },
+      )
+      .then(() => {
+        onCreated();
+        onClose();
+      })
+      .catch((error: unknown) => {
+        setSubmitError(
+          error instanceof Error ? error.message : "添加模型文件失败",
+        );
+      })
+      .finally(() => setSubmitting(false));
   };
 
+  const nodeSelector = (
+    <div className="mstore:space-y-1.5">
+      <Label htmlFor="mstore-model-node">节点 *</Label>
+      <Select
+        value={selectedNode}
+        onValueChange={(value) => {
+          if (value) setSelectedNode(value);
+        }}
+      >
+        <SelectTrigger id="mstore-model-node" className="mstore:w-full">
+          <SelectValue placeholder="选择目标节点" />
+        </SelectTrigger>
+        <SelectContent>
+          {nodes.map((node) => (
+            <SelectItem key={node.name} value={node.name}>
+              {node.name}
+              {node.gpuProduct
+                ? ` · ${node.gpuProduct}${node.gpuCount ? ` × ${node.gpuCount}` : ""}`
+                : ""}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+      {currentNode?.gpuProduct && (
+        <p className="mstore:text-xs mstore:text-muted-foreground">
+          GPU：{currentNode.gpuProduct}
+          {currentNode.gpuCount ? ` × ${currentNode.gpuCount}` : ""}
+        </p>
+      )}
+      {currentDisk && (
+        <p className="mstore:text-xs mstore:text-muted-foreground">
+          磁盘可用：{formatBytes(currentDisk.availableBytes)} /{" "}
+          {formatBytes(currentDisk.totalBytes)}
+        </p>
+      )}
+    </div>
+  );
+  const errorAlert = submitError && (
+    <Alert variant="destructive">
+      <AlertDescription>{submitError}</AlertDescription>
+    </Alert>
+  );
+
   return (
-    <Dialog open={open} onOpenChange={(next) => { if (!next) onClose(); }}>
-      <DialogContent className="mstore:flex mstore:h-[84vh] mstore:max-w-[1180px] mstore:w-[95vw] mstore:flex-col mstore:gap-0 mstore:overflow-hidden mstore:p-0">
-        <DialogHeader className="mstore:flex mstore:flex-row mstore:items-center mstore:justify-between mstore:border-b mstore:border-border mstore:px-5 mstore:py-3.5">
-          <DialogTitle className="mstore:text-base mstore:font-semibold">添加模型文件</DialogTitle>
-          <button
-            type="button"
-            aria-label="关闭"
-            onClick={onClose}
-            className="mstore:rounded-md mstore:p-1 mstore:text-muted-foreground mstore:hover:bg-muted mstore:hover:text-foreground"
-          >
-            <X className="mstore:size-4" />
-          </button>
-        </DialogHeader>
-
-        {/* Three-column body matching GPUStack Add Model File layout */}
-        <div className="mstore:grid mstore:min-h-0 mstore:flex-1 mstore:grid-cols-1 lg:mstore:grid-cols-[340px_1fr_320px]">
-          {/* Left column: Model Search List */}
-          <div className="mstore:flex mstore:min-h-0 mstore:flex-col mstore:border-b mstore:border-border lg:mstore:border-r lg:mstore:border-b-0">
-            {isHubSource ? (
-              <>
-                <div className="mstore:space-y-2.5 mstore:border-b mstore:border-border mstore:p-3.5">
-                  <div className="mstore:relative">
-                    <Search className="mstore:pointer-events-none mstore:absolute mstore:left-2.5 mstore:top-1/2 mstore:size-4 mstore:-translate-y-1/2 mstore:text-muted-foreground" />
-                    <Input
-                      ref={searchInputRef}
-                      type="search"
-                      value={query}
-                      onChange={(e) => setQuery(e.currentTarget.value)}
-                      placeholder="按 / 开始搜索模型"
-                      className="mstore:pl-8"
-                    />
-                  </div>
-                  <div className="mstore:grid mstore:grid-cols-2 mstore:gap-2">
-                    <Select value={sortBy} onValueChange={(v) => { if (v) { setSortBy(v); setPage(1); } }}>
-                      <SelectTrigger className="mstore:h-8 mstore:text-xs">
-                        <SelectValue placeholder="排序" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {SORT_OPTIONS.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            排序: {opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                    <Select value={quant} onValueChange={(v) => { if (v) { setQuant(v); setPage(1); } }}>
-                      <SelectTrigger className="mstore:h-8 mstore:text-xs">
-                        <SelectValue placeholder="量化" />
-                      </SelectTrigger>
-                      <SelectContent>
-                        {QUANT_OPTIONS.map((opt) => (
-                          <SelectItem key={opt.value} value={opt.value}>
-                            {opt.label}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="mstore:flex mstore:items-center mstore:justify-between mstore:text-xs mstore:text-muted-foreground">
-                    <div className="mstore:flex mstore:items-center mstore:gap-2">
-                      <button
-                        type="button"
-                        disabled={page <= 1}
-                        onClick={() => setPage((p) => Math.max(1, p - 1))}
-                        className="mstore:rounded mstore:p-1 mstore:hover:bg-muted disabled:mstore:opacity-40"
-                        aria-label="上一页"
-                      >
-                        <ChevronLeft className="mstore:size-3.5" />
-                      </button>
-                      <span>{page} / {totalPages.toLocaleString()}</span>
-                      <button
-                        type="button"
-                        disabled={page >= totalPages}
-                        onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                        className="mstore:rounded mstore:p-1 mstore:hover:bg-muted disabled:mstore:opacity-40"
-                        aria-label="下一页"
-                      >
-                        <ChevronRight className="mstore:size-3.5" />
-                      </button>
-                    </div>
-                    <span>共 {totalModels.toLocaleString()} 个</span>
-                  </div>
-                </div>
-
-                <div className="mstore:min-h-0 mstore:flex-1 mstore:space-y-2 mstore:overflow-y-auto mstore:p-3">
-                  {searchLoading && <LoadingBlock />}
-                  {!searchLoading && searchError && (
-                    <Alert variant="warning">
-                      <AlertDescription className="mstore:text-xs">
-                        无法连接远程模型库：{searchError}。你可以在右侧直接手动输入仓库名。
-                      </AlertDescription>
-                    </Alert>
-                  )}
-                  {!searchLoading && !searchError && models.length === 0 && (
-                    <p className="mstore:py-8 mstore:text-center mstore:text-xs mstore:text-muted-foreground">
-                      未找到匹配的模型
+    <Sheet
+      open={open}
+      dirty={
+        source === "local"
+          ? !!localPath.trim() || nameTouched
+          : subdirTouched || !!customRepo.trim()
+      }
+      onOpenChange={(next) => {
+        if (!next && !submitting) onClose();
+      }}
+    >
+      <SheetContent
+        side="right"
+        size="full"
+        className="mstore-sheet mstore:gap-0 mstore:p-0"
+      >
+        <TooltipProvider>
+          <header className="mstore-sheet-header">
+            <SheetTitle>添加模型文件</SheetTitle>
+            <SheetDescription className="mstore:sr-only">
+              从模型仓库下载，或注册节点上已有的模型目录。
+            </SheetDescription>
+            <div
+              className="mstore-source-tabs"
+              role="group"
+              aria-label="模型来源"
+            >
+              {SOURCE_OPTIONS.map((option) => (
+                <button
+                  key={option.value}
+                  className="mstore-source-tab"
+                  type="button"
+                  aria-pressed={source === option.value}
+                  disabled={
+                    submitting ||
+                    (!storeConfig.downloaderEnabled && option.value !== "local")
+                  }
+                  onClick={() => {
+                    if (option.value === source) return;
+                    setSource(option.value);
+                    setSelectedModel(null);
+                    setModels([]);
+                    setTotalModels(0);
+                    setReadmeData(null);
+                    setReadmeLoading(false);
+                    setSearchLoading(false);
+                    setSearchError("");
+                    setSubmitError("");
+                    setCustomRepo("");
+                    setQuery("");
+                    setDebouncedQuery("");
+                    setPage(1);
+                    setTargetSubdir("");
+                    setSubdirTouched(false);
+                  }}
+                >
+                  {option.label}
+                </button>
+              ))}
+            </div>
+          </header>
+          <div className="mstore-sheet-body" data-fill={isHubSource}>
+            {source === "local" ? (
+              <div className="mstore-grid-2">
+                <SectionCard
+                  title="添加本地模型目录"
+                  icon={<HardDrive className="mstore:size-4" />}
+                >
+                  <div className="mstore:space-y-5">
+                    <p className="mstore:text-sm mstore:leading-relaxed mstore:text-muted-foreground">
+                      注册节点上已存在的模型目录，无需复制或下载文件。目录可以位于默认扫描目录（
+                      {scanDirs.length ? scanDirs.join("、") : "/data/model"}
+                      ）之外；添加后会显示在模型文件列表中，并尝试关联模型库（Catalog）中的模型及配方，推理部署时自动锁定到所选节点。
                     </p>
-                  )}
-                  {!searchLoading && models.map((m) => {
-                    const active = selectedModel?.id === m.id;
-                    return (
-                      <button
-                        key={m.id}
-                        type="button"
-                        onClick={() => {
-                          setSelectedModel(m);
-                          setSubdirTouched(false);
+                    {!storeConfig.downloaderEnabled && (
+                      <Alert>
+                        <AlertDescription>
+                          当前未启用下载器，可以直接添加节点上的本地模型目录。
+                        </AlertDescription>
+                      </Alert>
+                    )}
+                    {nodeSelector}
+                    <div className="mstore:space-y-1.5">
+                      <Label htmlFor="mstore-local-path">
+                        节点本地目录绝对路径 *
+                      </Label>
+                      <Input
+                        id="mstore-local-path"
+                        value={localPath}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value;
+                          setLocalPath(value);
+                          if (!nameTouched) setLocalName(suggestSubdir(value));
                         }}
-                        className={`mstore:w-full mstore:rounded-lg mstore:border mstore:p-3 mstore:text-left mstore:transition-colors ${
-                          active
-                            ? "mstore:border-primary mstore:bg-accent/60"
-                            : "mstore:border-border mstore:bg-card mstore:hover:border-primary/40 mstore:hover:bg-muted/50"
-                        }`}
-                      >
-                        <div className="mstore:flex mstore:items-center mstore:gap-1.5 mstore:truncate mstore:text-sm mstore:font-medium">
-                          <Sparkles className="mstore:size-3.5 mstore:shrink-0 mstore:text-primary" />
-                          <span className="mstore:truncate" title={m.id}>{m.id}</span>
+                        placeholder="/data/weights/Qwen3-32B"
+                        aria-invalid={
+                          !!localPath.trim() &&
+                          !localPath.trim().startsWith("/")
+                        }
+                      />
+                      <p className="mstore:text-xs mstore:text-muted-foreground">
+                        填写所选节点上的现有目录，以 / 开头。
+                      </p>
+                    </div>
+                    <div className="mstore:space-y-1.5">
+                      <Label htmlFor="mstore-local-name">模型名称 / 标识</Label>
+                      <Input
+                        id="mstore-local-name"
+                        value={localName}
+                        onChange={(event) => {
+                          setLocalName(event.currentTarget.value);
+                          setNameTouched(true);
+                        }}
+                        placeholder="Qwen/Qwen3-32B"
+                      />
+                      <p className="mstore:text-xs mstore:leading-relaxed mstore:text-muted-foreground">
+                        默认使用目录名。用于列表展示、节点标签键和配方匹配；可填写模型标识，例如
+                        Qwen/Qwen3-32B。
+                      </p>
+                    </div>
+                    {errorAlert}
+                  </div>
+                </SectionCard>
+                <aside>
+                  <SectionCard title="配置预览">
+                    <dl className="mstore-config-preview">
+                      {[
+                        ["目标节点", selectedNode || "未选择"],
+                        ["完整路径", cleanLocalPath || "未填写"],
+                        ["模型标识", localModelName || "未填写"],
+                        [
+                          "节点标签",
+                          `${storeConfig.labelPrefix}/${previewLabelKey(localModelName)}=ready`,
+                        ],
+                        ["来源类型", "Local (手动添加)"],
+                        [
+                          "扫描范围提示",
+                          cleanLocalPath
+                            ? inScanDirs
+                              ? "在默认扫描目录内"
+                              : "在默认扫描目录之外，可手动注册"
+                            : "未填写",
+                        ],
+                      ].map(([label, value]) => (
+                        <div key={label}>
+                          <dt>{label}</dt>
+                          <dd title={value}>{value}</dd>
                         </div>
-                        <div className="mstore:mt-2 mstore:flex mstore:items-center mstore:gap-3 mstore:text-xs mstore:text-muted-foreground">
-                          {m.updatedAt && <span>{formatRelativeTime(m.updatedAt)}</span>}
-                          <span className="mstore:inline-flex mstore:items-center mstore:gap-1">
-                            <Heart className="mstore:size-3" /> {formatCompactCount(m.likes)}
-                          </span>
-                          <span className="mstore:inline-flex mstore:items-center mstore:gap-1">
-                            <Download className="mstore:size-3" /> {formatCompactCount(m.downloads)}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </>
-            ) : (
-              <div className="mstore:space-y-3 mstore:p-4">
-                <p className="mstore:text-sm mstore:font-medium">
-                  {source === "stage" ? "从共享存储拷贝到节点本地盘" : "从对象存储 S3 拉取模型"}
-                </p>
-                <p className="mstore:text-xs mstore:leading-relaxed mstore:text-muted-foreground">
-                  {source === "stage"
-                    ? "适合将 NFS / Lustre 共享目录上的模型权重预热到目标 GPU 节点的本地高速 NVMe 盘（支持断点续传和同盘原子生效）。"
-                    : "适合内网 / 离线环境通过对象存储中转分发模型权重到 GPU 节点本地目录。"}
-                </p>
-                <div className="mstore:space-y-1.5">
-                  <Label className="mstore:text-xs">
-                    {source === "stage" ? "共享存储源路径 *" : "S3 路径 (bucket/prefix) *"}
-                  </Label>
-                  <Input
-                    value={customRepo}
-                    onChange={(e) => {
-                      setCustomRepo(e.currentTarget.value);
-                      setSubdirTouched(false);
-                    }}
-                    placeholder={source === "stage" ? "/mnt/nfs/models/qwen32" : "models-bucket/qwen32"}
-                  />
-                </div>
+                      ))}
+                    </dl>
+                  </SectionCard>
+                </aside>
               </div>
-            )}
-          </div>
-
-          {/* Middle column: Selected Model Details & README.md */}
-          <div className="mstore:flex mstore:min-h-0 mstore:flex-col mstore:border-b mstore:border-border lg:mstore:border-r lg:mstore:border-b-0">
-            {isHubSource && selectedModel ? (
-              <>
-                <div className="mstore:space-y-2 mstore:border-b mstore:border-border mstore:px-5 mstore:py-3.5">
-                  <div className="mstore:flex mstore:items-center mstore:justify-between mstore:gap-2">
-                    <h3 className="mstore:truncate mstore:text-sm mstore:font-semibold">{selectedModel.id}</h3>
-                    {selectedModel.url && (
+            ) : (
+              <div className="mstore-grid-3">
+                <SectionCard
+                  title="选择模型"
+                  className="mstore-col"
+                  padded={false}
+                  contentClassName="mstore-sheet-card-content"
+                >
+                  <div className="mstore:space-y-2.5 mstore:border-b mstore:border-border mstore:p-3.5">
+                    <div className="mstore:relative">
+                      <Search className="mstore:pointer-events-none mstore:absolute mstore:left-2.5 mstore:top-1/2 mstore:size-4 mstore:-translate-y-1/2 mstore:text-muted-foreground" />
+                      <Input
+                        ref={searchInputRef}
+                        type="search"
+                        value={query}
+                        onChange={(event) =>
+                          setQuery(event.currentTarget.value)
+                        }
+                        placeholder="按 / 搜索模型"
+                        className="mstore:pl-8"
+                      />
+                    </div>
+                    <div className="mstore:grid mstore:grid-cols-2 mstore:gap-2">
+                      <Select
+                        value={sortBy}
+                        onValueChange={(value) => {
+                          if (value) {
+                            setSortBy(value);
+                            setPage(1);
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="mstore:h-8 mstore:w-full mstore:text-xs">
+                          <SelectValue>{SORT_OPTIONS.find((option) => option.value === sortBy)?.label}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {SORT_OPTIONS.map((option) => (
+                            <SelectItem key={option.value} value={option.value}>
+                              {option.label}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                      <Select
+                        value={quant}
+                        onValueChange={(value) => {
+                          if (value) {
+                            setQuant(value);
+                            setPage(1);
+                          }
+                        }}
+                      >
+                        <SelectTrigger className="mstore:h-8 mstore:w-full mstore:text-xs">
+                          <SelectValue>{quant === "all" ? "全部量化" : quant}</SelectValue>
+                        </SelectTrigger>
+                        <SelectContent>
+                          {QUANT_OPTIONS.map((option) => (
+                            <SelectItem key={option} value={option}>
+                              {option === "all" ? "全部量化" : option}
+                            </SelectItem>
+                          ))}
+                        </SelectContent>
+                      </Select>
+                    </div>
+                    <div className="mstore:flex mstore:items-center mstore:justify-between mstore:text-xs mstore:text-muted-foreground">
+                      <div className="mstore:flex mstore:items-center mstore:gap-2">
+                        <button
+                          type="button"
+                          aria-label="上一页"
+                          disabled={page <= 1 || searchLoading}
+                          onClick={() => setPage(page - 1)}
+                          className="mstore:rounded mstore:p-1 mstore:hover:bg-muted mstore:disabled:opacity-40"
+                        >
+                          <ChevronLeft className="mstore:size-3.5" />
+                        </button>
+                        <span>
+                          {page} / {totalPages.toLocaleString()}
+                        </span>
+                        <button
+                          type="button"
+                          aria-label="下一页"
+                          disabled={page >= totalPages || searchLoading}
+                          onClick={() => setPage(page + 1)}
+                          className="mstore:rounded mstore:p-1 mstore:hover:bg-muted mstore:disabled:opacity-40"
+                        >
+                          <ChevronRight className="mstore:size-3.5" />
+                        </button>
+                      </div>
+                      <span>共 {totalModels.toLocaleString()} 个</span>
+                    </div>
+                  </div>
+                  <div className="mstore-model-list">
+                    {searchLoading ? (
+                      <LoadingBlock />
+                    ) : searchError ? (
+                      <Alert variant="warning">
+                        <AlertDescription>
+                          无法连接远程模型库：{searchError}
+                          。可在下载目标中手动填写仓库 ID。
+                        </AlertDescription>
+                      </Alert>
+                    ) : models.length === 0 ? (
+                      <p className="mstore:py-8 mstore:text-center mstore:text-xs mstore:text-muted-foreground">
+                        未找到匹配的模型
+                      </p>
+                    ) : (
+                      models.map((model) => (
+                        <button
+                          key={model.id}
+                          type="button"
+                          className="mstore-choice-card"
+                          aria-pressed={selectedModel?.id === model.id}
+                          onClick={() => {
+                            setSelectedModel(model);
+                            setSubdirTouched(false);
+                          }}
+                        >
+                          <span className="mstore:flex mstore:min-w-0 mstore:items-center mstore:gap-1.5 mstore:text-sm mstore:font-medium">
+                            <Sparkles className="mstore:size-3.5 mstore:shrink-0 mstore:text-primary" />
+                            <span className="mstore:truncate" title={model.id}>
+                              {model.id}
+                            </span>
+                          </span>
+                          <span className="mstore:flex mstore:flex-wrap mstore:items-center mstore:gap-3 mstore:text-xs mstore:text-muted-foreground">
+                            {model.updatedAt && (
+                              <span>{formatRelativeTime(model.updatedAt)}</span>
+                            )}
+                            <span className="mstore:inline-flex mstore:items-center mstore:gap-1">
+                              <Heart className="mstore:size-3" />
+                              {formatCompactCount(model.likes)}
+                            </span>
+                            <span className="mstore:inline-flex mstore:items-center mstore:gap-1">
+                              <Download className="mstore:size-3" />
+                              {formatCompactCount(model.downloads)}
+                            </span>
+                          </span>
+                        </button>
+                      ))
+                    )}
+                  </div>
+                </SectionCard>
+                <SectionCard
+                  title="模型详情"
+                  className="mstore-col"
+                  padded={false}
+                  contentClassName="mstore-sheet-card-content"
+                  actions={
+                    selectedModel?.url ? (
                       <a
                         href={selectedModel.url}
                         target="_blank"
                         rel="noreferrer"
-                        className="mstore:inline-flex mstore:shrink-0 mstore:items-center mstore:gap-1 mstore:text-xs mstore:text-primary mstore:hover:underline"
+                        aria-label="打开模型仓库"
+                        className="mstore:text-primary"
                       >
-                        <ExternalLink className="mstore:size-3.5" />
+                        <ExternalLink className="mstore:size-4" />
                       </a>
-                    )}
-                  </div>
-                  <div className="mstore:flex mstore:flex-wrap mstore:items-center mstore:gap-1.5">
-                    {selectedModel.architecture && (
-                      <Badge variant="outline" className="mstore:text-xs">
-                        架构: {selectedModel.architecture}
-                      </Badge>
-                    )}
-                    {selectedModel.task && (
-                      <Badge variant="secondary" className="mstore:text-xs">
-                        {selectedModel.task}
-                      </Badge>
-                    )}
-                    {selectedModel.sizeBytes ? (
-                      <Badge variant="outline" className="mstore:text-xs">
-                        预计大小: {formatBytes(selectedModel.sizeBytes)}
-                      </Badge>
-                    ) : null}
-                  </div>
-                </div>
-                <div className="mstore:min-h-0 mstore:flex-1 mstore:overflow-y-auto mstore:px-5 mstore:py-4">
-                  <p className="mstore:mb-2 mstore:text-xs mstore:font-medium mstore:text-muted-foreground">README.md</p>
-                  {readmeLoading ? (
-                    <LoadingBlock />
+                    ) : undefined
+                  }
+                >
+                  {selectedModel ? (
+                    <>
+                      <div className="mstore:space-y-2 mstore:border-b mstore:border-border mstore:px-4 mstore:py-3.5">
+                        <h3 className="mstore:break-words mstore:text-sm mstore:font-semibold">
+                          {selectedModel.id}
+                        </h3>
+                        <div className="mstore:flex mstore:flex-wrap mstore:gap-1.5">
+                          {(readmeData?.architecture ||
+                            selectedModel.architecture) && (
+                            <Badge variant="outline">
+                              架构：
+                              {readmeData?.architecture ||
+                                selectedModel.architecture}
+                            </Badge>
+                          )}
+                          {(readmeData?.task || selectedModel.task) && (
+                            <Badge variant="secondary">
+                              {readmeData?.task || selectedModel.task}
+                            </Badge>
+                          )}
+                          {!!selectedModel.sizeBytes && (
+                            <Badge variant="outline">
+                              预计大小：{formatBytes(selectedModel.sizeBytes)}
+                            </Badge>
+                          )}
+                        </div>
+                      </div>
+                      <div className="mstore-model-readme">
+                        <p className="mstore:mb-2 mstore:text-xs mstore:font-medium mstore:text-muted-foreground">
+                          README.md
+                        </p>
+                        {readmeLoading ? (
+                          <LoadingBlock />
+                        ) : (
+                          <MarkdownPreview
+                            markdown={
+                              readmeData?.readme ||
+                              selectedModel.description ||
+                              "暂无模型说明。选择下载目标后，点击「开始下载」。"
+                            }
+                          />
+                        )}
+                      </div>
+                    </>
                   ) : (
-                    <MarkdownPreview
-                      markdown={
-                        readmeData?.readme ||
-                        selectedModel.description ||
-                        `# ${selectedModel.id}\n\n选择右侧目标节点与本地目录后，点击「保存」即可通过节点标签触发下载。`
-                      }
-                    />
+                    <div className="mstore:p-8 mstore:text-center mstore:text-sm mstore:text-muted-foreground">
+                      在左侧选择模型，查看说明与元信息。
+                    </div>
                   )}
-                </div>
-              </>
-            ) : (
-              <div className="mstore:flex mstore:flex-1 mstore:flex-col mstore:items-center mstore:justify-center mstore:gap-2 mstore:p-8 mstore:text-center mstore:text-sm mstore:text-muted-foreground">
-                <HardDrive className="mstore:size-8 mstore:opacity-40" />
-                <p>
-                  {isHubSource
-                    ? "在左侧搜索并选择一个模型查看 README 与元信息"
-                    : "在左侧填写源路径，在右侧选择目标节点与本地目录"}
-                </p>
+                </SectionCard>
+                <SectionCard
+                  title="下载目标"
+                  className="mstore-col"
+                  contentClassName="mstore-target-content"
+                >
+                  <div className="mstore:space-y-4">
+                    {nodeSelector}
+                    {searchError && (
+                      <div className="mstore:space-y-1.5">
+                        <Label htmlFor="mstore-custom-repo">
+                          模型仓库 ID *
+                        </Label>
+                        <Input
+                          id="mstore-custom-repo"
+                          value={customRepo}
+                          onChange={(event) => {
+                            setCustomRepo(event.currentTarget.value);
+                            setSubdirTouched(false);
+                          }}
+                          placeholder="Qwen/Qwen3-32B"
+                        />
+                      </div>
+                    )}
+                    {rootDirs.length > 1 && (
+                      <div className="mstore:space-y-1.5">
+                        <Label htmlFor="mstore-root">模型根目录 *</Label>
+                        <Select
+                          value={targetDir}
+                          onValueChange={(value) => {
+                            if (value) setTargetDir(value);
+                          }}
+                        >
+                          <SelectTrigger id="mstore-root" className="mstore:w-full">
+                            <SelectValue />
+                          </SelectTrigger>
+                          <SelectContent>
+                            {rootDirs.map((dir) => (
+                              <SelectItem key={dir} value={dir}>
+                                {dir}
+                              </SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                      </div>
+                    )}
+                    <div className="mstore:space-y-1.5">
+                      <div className="mstore:flex mstore:items-center mstore:gap-1">
+                        <Label htmlFor="mstore-target-subdir">本地目录 *</Label>
+                        <Tooltip>
+                          <TooltipTrigger
+                            render={
+                              <button
+                                type="button"
+                                aria-label="本地目录说明"
+                                className="mstore:text-muted-foreground"
+                              />
+                            }
+                          >
+                            <CircleHelp className="mstore:size-3.5" />
+                          </TooltipTrigger>
+                          <TooltipContent>
+                            模型根目录 {targetDir}{" "}
+                            内的相对子目录。下载临时文件保存在同盘的{" "}
+                            {storeConfig.stagingDirName || ".staging"}{" "}
+                            下，完成后生效。
+                          </TooltipContent>
+                        </Tooltip>
+                      </div>
+                      <Input
+                        id="mstore-target-subdir"
+                        value={targetSubdir}
+                        onChange={(event) => {
+                          setTargetSubdir(event.currentTarget.value);
+                          setSubdirTouched(true);
+                        }}
+                        placeholder="Qwen3-32B"
+                      />
+                    </div>
+                    <dl className="mstore-config-preview mstore-target-preview">
+                      {[
+                        ["最终路径", finalPath],
+                        ["临时目录", stagingPath],
+                        [
+                          "节点标签",
+                          `${storeConfig.labelPrefix}/${previewLabelKey(targetSubdir)}`,
+                        ],
+                      ].map(([label, value]) => (
+                        <div key={label}>
+                          <dt>{label}</dt>
+                          <dd title={value}>{value}</dd>
+                        </div>
+                      ))}
+                    </dl>
+                    {errorAlert}
+                  </div>
+                </SectionCard>
               </div>
             )}
           </div>
-
-          {/* Right column: Target Placement Form */}
-          <div className="mstore:flex mstore:min-h-0 mstore:flex-col mstore:justify-between mstore:bg-muted/20">
-            <div className="mstore:space-y-4 mstore:overflow-y-auto mstore:p-4">
-              <h4 className="mstore:text-sm mstore:font-semibold">选择目标位置</h4>
-
-              <div className="mstore:space-y-1.5">
-                <Label className="mstore:text-xs">来源 *</Label>
-                <Select
-                  value={source}
-                  onValueChange={(v) => {
-                    if (!v) return;
-                    setSource(v as SourceProvider);
-                    setSelectedModel(null);
-                    setPage(1);
-                    setSubdirTouched(false);
-                  }}
-                >
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {SOURCE_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-
-              {isHubSource && searchError && (
-                <div className="mstore:space-y-1.5">
-                  <Label className="mstore:text-xs">手动输入模型仓库 ID *</Label>
-                  <Input
-                    value={customRepo}
-                    onChange={(e) => {
-                      setCustomRepo(e.currentTarget.value);
-                      setSubdirTouched(false);
-                    }}
-                    placeholder="例如 Qwen/Qwen2.5-32B-Instruct"
-                  />
-                </div>
-              )}
-
-              <div className="mstore:space-y-1.5">
-                <Label className="mstore:text-xs">节点 *</Label>
-                <Select value={selectedNode} onValueChange={(v) => { if (v) setSelectedNode(v); }}>
-                  <SelectTrigger>
-                    <SelectValue placeholder="选择目标节点" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {nodes.map((n) => (
-                      <SelectItem key={n.name} value={n.name}>
-                        <div className="mstore:flex mstore:items-center mstore:gap-2">
-                          <span>{n.name}</span>
-                          {n.gpuProduct && (
-                            <span className="mstore:text-xs mstore:text-muted-foreground">({n.gpuProduct})</span>
-                          )}
-                        </div>
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-                {currentDisk && (
-                  <p className="mstore:text-xs mstore:text-muted-foreground">
-                    磁盘可用空间：{formatBytes(currentDisk.availableBytes)} / {formatBytes(currentDisk.totalBytes)}
-                  </p>
-                )}
-              </div>
-
-              {storeConfig.modelDirs.length > 1 && (
-                <div className="mstore:space-y-1.5">
-                  <Label className="mstore:text-xs">模型根目录 *</Label>
-                  <Select value={targetDir} onValueChange={(v) => { if (v) setTargetDir(v); }}>
-                    <SelectTrigger>
-                      <SelectValue />
-                    </SelectTrigger>
-                    <SelectContent>
-                      {storeConfig.modelDirs.map((d) => (
-                        <SelectItem key={d} value={d}>
-                          {d}
-                        </SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
-              )}
-
-              <div className="mstore:space-y-1.5">
-                <div className="mstore:flex mstore:items-center mstore:gap-1">
-                  <Label className="mstore:text-xs">本地目录 *</Label>
-                  <Tooltip>
-                    <TooltipTrigger render={<button type="button" className="mstore:text-muted-foreground" aria-label="目录说明" />}>
-                      <CircleHelp className="mstore:size-3.5" />
-                    </TooltipTrigger>
-                    <TooltipContent>
-                      位于所选模型根目录（{targetDir}）内的相对子目录；下载临时目录同样位于同盘 {storeConfig.stagingDirName || ".staging"} 下，避免跨挂载盘空间不足。
-                    </TooltipContent>
-                  </Tooltip>
-                </div>
-                <Input
-                  value={targetSubdir}
-                  onChange={(e) => {
-                    setTargetSubdir(e.currentTarget.value);
-                    setSubdirTouched(true);
-                  }}
-                  placeholder="例如 qwen32"
-                />
-              </div>
-
-              <div className="mstore:space-y-1.5 mstore:rounded-md mstore:border mstore:border-border mstore:bg-background mstore:p-3 mstore:text-xs">
-                <div className="mstore:flex mstore:justify-between mstore:gap-2">
-                  <span className="mstore:text-muted-foreground">最终路径</span>
-                  <code className="mstore:truncate mstore:font-mono">{finalPathPreview}</code>
-                </div>
-                <div className="mstore:flex mstore:justify-between mstore:gap-2">
-                  <span className="mstore:text-muted-foreground">临时目录</span>
-                  <code className="mstore:truncate mstore:font-mono">{stagingPathPreview}</code>
-                </div>
-                <div className="mstore:flex mstore:justify-between mstore:gap-2">
-                  <span className="mstore:text-muted-foreground">节点标签</span>
-                  <code className="mstore:truncate mstore:font-mono">
-                    {storeConfig.labelPrefix}/{computedLabelKey}
-                  </code>
-                </div>
-              </div>
-
-              {submitError && (
-                <Alert variant="destructive">
-                  <AlertDescription className="mstore:text-xs">{submitError}</AlertDescription>
-                </Alert>
-              )}
-            </div>
-
-            <div className="mstore:flex mstore:items-center mstore:justify-end mstore:gap-2 mstore:border-t mstore:border-border mstore:bg-background mstore:px-4 mstore:py-3">
-              <Button variant="outline" onClick={onClose} disabled={submitting}>
-                取消
-              </Button>
-              <Button onClick={handleSave} disabled={submitting}>
-                {submitting ? "提交中…" : "保存"}
-              </Button>
-            </div>
-          </div>
-        </div>
-      </DialogContent>
-    </Dialog>
+          <footer className="mstore-sheet-footer">
+            <SheetCancelButton disabled={submitting}>取消</SheetCancelButton>
+            <Button onClick={handleSave} disabled={submitting}>
+              {submitting
+                ? "提交中…"
+                : source === "local"
+                  ? "添加本地目录"
+                  : "开始下载"}
+            </Button>
+          </footer>
+        </TooltipProvider>
+      </SheetContent>
+    </Sheet>
   );
 }

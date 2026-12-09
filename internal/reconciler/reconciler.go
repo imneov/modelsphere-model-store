@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"reflect"
 	"sort"
 	"strings"
@@ -110,6 +111,40 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, bgCtx context.Context) e
 	}
 
 	diskSnap := r.scanner.Scan()
+	if r.dynClient != nil {
+		u, err := r.dynClient.Resource(v1alpha1.NodeModelGVR).Get(ctx, r.nodeName, metav1.GetOptions{})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("get NodeModel %q registered paths: %w", r.nodeName, err)
+		}
+		if err == nil {
+			nm, err := v1alpha1.NodeModelFromUnstructured(u)
+			if err != nil {
+				return err
+			}
+			for _, registered := range nm.Spec.RegisteredPaths {
+				if _, exists := diskSnap.Models[registered.Key]; exists {
+					continue
+				}
+				name := registered.Name
+				if name == "" {
+					name = filepath.Base(registered.Path)
+				}
+				dm, accessible := r.scanner.ScanExternalPath(registered.Path, registered.Key, name)
+				if !accessible {
+					dm = scanner.DiskModel{
+						Key: registered.Key, Name: name, RelPath: name,
+						RootDir: filepath.Dir(registered.Path), FullPath: registered.Path,
+						State: v1alpha1.StateReady, Format: "local-registered",
+						Message: "Registered external local directory (outside agent modelDirs mount)",
+					}
+					if registered.AddedAt != nil {
+						dm.LastModified = registered.AddedAt.Time
+					}
+				}
+				diskSnap.Models[registered.Key] = dm
+			}
+		}
+	}
 
 	// Process label-driven download/delete/cancel intents before merging final state.
 	if r.downloads != nil && r.cfg.DownloaderEnabled() {

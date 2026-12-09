@@ -35,6 +35,10 @@ config:
   # exact same paths inside the DaemonSet so .staging stays on the model disk).
   modelDirs:
     - /data/model
+  # Optional host filesystem mount prefix for inspecting registered directories
+  # outside modelDirs. Configure its mount with extraVolumes/extraVolumeMounts.
+  # Empty leaves unmounted external registrations as manually declared ready.
+  hostRootPath: ""
   labelPrefix: model.modelsphere.dev
   scanInterval: 60s
   debounceInterval: 3s

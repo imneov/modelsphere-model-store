@@ -126,6 +126,10 @@ func MergeState(
 }
 
 func entryFromDisk(dm scanner.DiskModel, now time.Time) v1alpha1.NodeModelEntry {
+	source := "local"
+	if dm.Format == "local-registered" {
+		source = "local-registered"
+	}
 	return v1alpha1.NodeModelEntry{
 		Key:          dm.Key,
 		Name:         dm.Name,
@@ -133,7 +137,7 @@ func entryFromDisk(dm scanner.DiskModel, now time.Time) v1alpha1.NodeModelEntry 
 		RootDir:      dm.RootDir,
 		FullPath:     dm.FullPath,
 		State:        dm.State,
-		Source:       "local",
+		Source:       source,
 		Format:       dm.Format,
 		SizeBytes:    dm.SizeBytes,
 		FileCount:    dm.FileCount,
