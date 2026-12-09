@@ -86,6 +86,42 @@ function stateMeta(item: ModelFileItem): { label: string; variant: StatusVariant
   }
 }
 
+type StateFilterValue = "all" | "downloading" | "ready" | "incomplete" | "failed" | "deleting";
+
+const STATE_FILTER_OPTIONS: Array<{ value: StateFilterValue; label: string }> = [
+  { value: "all", label: "全部状态" },
+  { value: "downloading", label: "下载中" },
+  { value: "ready", label: "Ready" },
+  { value: "incomplete", label: "Incomplete" },
+  { value: "failed", label: "Failed" },
+  { value: "deleting", label: "Deleting" },
+];
+
+function stateSortRank(state: ModelState): number {
+  switch (state) {
+    case "downloading":
+      return 0;
+    case "pending":
+      return 1;
+    case "deleting":
+      return 2;
+    case "failed":
+      return 3;
+    case "incomplete":
+      return 4;
+    case "ready":
+      return 5;
+    default:
+      return 6;
+  }
+}
+
+function matchesStateFilter(state: ModelState, filter: StateFilterValue): boolean {
+  if (filter === "all") return true;
+  if (filter === "downloading") return state === "downloading" || state === "pending";
+  return state === filter;
+}
+
 export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: ModelFileListProps) {
   const [storeConfig, setStoreConfig] = useState<StoreConfig>(DEFAULT_CONFIG);
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
@@ -96,6 +132,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   // Filters & table state
   const [search, setSearch] = useState("");
   const [nodeFilter, setNodeFilter] = useState("all");
+  const [stateFilter, setStateFilter] = useState<StateFilterValue>("all");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
@@ -154,16 +191,55 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     return () => clearInterval(timer);
   }, [hasActiveJobs, loadAll]);
 
+  const stateCounts = useMemo(() => {
+    const counts: Record<StateFilterValue, number> = {
+      all: 0,
+      downloading: 0,
+      ready: 0,
+      incomplete: 0,
+      failed: 0,
+      deleting: 0,
+    };
+    const needle = search.trim().toLowerCase();
+    for (const it of items) {
+      if (nodeFilter !== "all" && it.node !== nodeFilter) continue;
+      if (
+        needle &&
+        ![it.source, it.node, it.relPath, it.fullPath, it.key, it.name].some((s) =>
+          s.toLowerCase().includes(needle),
+        )
+      ) {
+        continue;
+      }
+      counts.all += 1;
+      if (it.state === "downloading" || it.state === "pending") counts.downloading += 1;
+      else if (it.state in counts) counts[it.state as Exclude<StateFilterValue, "all" | "downloading">] += 1;
+    }
+    return counts;
+  }, [items, search, nodeFilter]);
+
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
-    return items.filter((it) => {
+    const list = items.filter((it) => {
       if (nodeFilter !== "all" && it.node !== nodeFilter) return false;
+      if (!matchesStateFilter(it.state, stateFilter)) return false;
       if (!needle) return true;
       return [it.source, it.node, it.relPath, it.fullPath, it.key, it.name].some((s) =>
         s.toLowerCase().includes(needle),
       );
     });
-  }, [items, search, nodeFilter]);
+    if (!sort) {
+      return [...list].sort((a, b) => {
+        const rankDiff = stateSortRank(a.state) - stateSortRank(b.state);
+        if (rankDiff !== 0) return rankDiff;
+        const ua = a.updatedAt ?? "";
+        const ub = b.updatedAt ?? "";
+        if (ua !== ub) return ub.localeCompare(ua);
+        return a.id.localeCompare(b.id);
+      });
+    }
+    return list;
+  }, [items, search, nodeFilter, stateFilter, sort]);
 
   const allVisibleSelected =
     filtered.length > 0 && filtered.every((it) => selectedIds.has(it.id));
@@ -293,6 +369,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     {
       key: "state",
       title: "状态",
+      sortable: true,
       width: 170,
       render: (row) => {
         const meta = stateMeta(row);
@@ -556,7 +633,9 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 }}
               >
                 <SelectTrigger className="mstore:w-44" aria-label="按节点筛选">
-                  <SelectValue placeholder="按节点筛选" />
+                  <SelectValue placeholder="按节点筛选">
+                    {nodeFilter === "all" ? "全部节点" : nodeFilter}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
                   <SelectItem value="all">全部节点</SelectItem>
@@ -567,6 +646,45 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                   ))}
                 </SelectContent>
               </Select>
+
+              <Select
+                value={stateFilter}
+                onValueChange={(v) => {
+                  if (!v) return;
+                  setStateFilter(v as StateFilterValue);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger className="mstore:w-36" aria-label="按状态筛选">
+                  <SelectValue placeholder="按状态筛选">
+                    {STATE_FILTER_OPTIONS.find((opt) => opt.value === stateFilter)?.label ?? "全部状态"}
+                    {stateFilter !== "all" ? ` (${stateCounts[stateFilter]})` : ""}
+                  </SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  {STATE_FILTER_OPTIONS.map((opt) => (
+                    <SelectItem key={opt.value} value={opt.value}>
+                      {opt.label}
+                      {opt.value !== "all" && stateCounts[opt.value] > 0 ? ` (${stateCounts[opt.value]})` : ""}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+
+              {stateCounts.downloading > 0 && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant={stateFilter === "downloading" ? "default" : "outline"}
+                  onClick={() => {
+                    setStateFilter((cur) => (cur === "downloading" ? "all" : "downloading"));
+                    setPage(1);
+                  }}
+                >
+                  <Download className="mstore:size-3.5" />
+                  下载中 ({stateCounts.downloading})
+                </Button>
+              )}
             </div>
           }
           toolbarLeft={
@@ -611,14 +729,16 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
               )}
             </div>
           }
-          emptyTitle={search || nodeFilter !== "all" ? "未找到匹配的模型文件" : "暂无模型文件"}
+          emptyTitle={search || nodeFilter !== "all" || stateFilter !== "all" ? "未找到匹配的模型文件" : "暂无模型文件"}
           emptyAction={
-            search || nodeFilter !== "all" ? (
+            search || nodeFilter !== "all" || stateFilter !== "all" ? (
               <Button
                 variant="outline"
                 onClick={() => {
                   setSearch("");
                   setNodeFilter("all");
+                  setStateFilter("all");
+                  setPage(1);
                 }}
               >
                 清除筛选
@@ -641,6 +761,11 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         storeConfig={storeConfig}
         onClose={() => setAddModal((cur) => ({ ...cur, open: false }))}
         onCreated={() => {
+          setPage(1);
+          setSearch("");
+          if (stateFilter !== "all" && stateFilter !== "downloading") {
+            setStateFilter("all");
+          }
           void loadAll();
         }}
       />
