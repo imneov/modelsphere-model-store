@@ -51,7 +51,26 @@ type RegisteredLocalPath struct {
 }
 
 type NodeModelSpec struct {
-	RegisteredPaths []RegisteredLocalPath `json:"registeredPaths,omitempty"`
+	RegisteredPaths []RegisteredLocalPath       `json:"registeredPaths,omitempty"`
+	Demands         map[string]SchedulingDemand `json:"demands,omitempty"`
+}
+
+type SchedulingDemand struct {
+	ServiceReferences int  `json:"serviceReferences,omitempty"`
+	DeploymentPlanned bool `json:"deploymentPlanned,omitempty"`
+	PrewarmRequested  bool `json:"prewarmRequested,omitempty"`
+	WakeOnDemand      bool `json:"wakeOnDemand,omitempty"`
+	Evict             bool `json:"evict,omitempty"`
+}
+
+type FileStatus struct {
+	State   string `json:"state"`
+	Message string `json:"message,omitempty"`
+}
+
+type SchedulingStatus struct {
+	Eligible   bool         `json:"eligible"`
+	GraceUntil *metav1.Time `json:"graceUntil,omitempty"`
 }
 
 type NodeModelStatus struct {
@@ -71,22 +90,24 @@ type DiskStatus struct {
 }
 
 type NodeModelEntry struct {
-	Key             string       `json:"key"`
-	Name            string       `json:"name"`
-	RelPath         string       `json:"relPath"`
-	RootDir         string       `json:"rootDir,omitempty"`
-	FullPath        string       `json:"fullPath,omitempty"`
-	State           ModelState   `json:"state"`
-	Source          string       `json:"source,omitempty"`
-	Revision        string       `json:"revision,omitempty"`
-	Format          string       `json:"format,omitempty"`
-	SizeBytes       int64        `json:"sizeBytes,omitempty"`
-	DownloadedBytes int64        `json:"downloadedBytes,omitempty"`
-	ExpectedBytes   int64        `json:"expectedBytes,omitempty"`
-	FileCount       int          `json:"fileCount,omitempty"`
-	Message         string       `json:"message,omitempty"`
-	LastModified    *metav1.Time `json:"lastModified,omitempty"`
-	UpdatedAt       *metav1.Time `json:"updatedAt,omitempty"`
+	Key             string           `json:"key"`
+	Name            string           `json:"name"`
+	RelPath         string           `json:"relPath"`
+	RootDir         string           `json:"rootDir,omitempty"`
+	FullPath        string           `json:"fullPath,omitempty"`
+	State           ModelState       `json:"state,omitempty"`
+	File            FileStatus       `json:"file,omitempty"`
+	Scheduling      SchedulingStatus `json:"scheduling,omitempty"`
+	Source          string           `json:"source,omitempty"`
+	Revision        string           `json:"revision,omitempty"`
+	Format          string           `json:"format,omitempty"`
+	SizeBytes       int64            `json:"sizeBytes,omitempty"`
+	DownloadedBytes int64            `json:"downloadedBytes,omitempty"`
+	ExpectedBytes   int64            `json:"expectedBytes,omitempty"`
+	FileCount       int              `json:"fileCount,omitempty"`
+	Message         string           `json:"message,omitempty"`
+	LastModified    *metav1.Time     `json:"lastModified,omitempty"`
+	UpdatedAt       *metav1.Time     `json:"updatedAt,omitempty"`
 }
 
 // ModelSource maps a model key to a remote or shared-storage source URI.
@@ -114,6 +135,80 @@ type AuthSecretRef struct {
 	TokenKey  string `json:"tokenKey,omitempty"`
 }
 
+const (
+	TaskDownload  = "download"
+	TaskVerify    = "verify"
+	TaskDelete    = "delete"
+	TaskPending   = "pending"
+	TaskRunning   = "running"
+	TaskVerifying = "verifying"
+	TaskSucceeded = "succeeded"
+	TaskFailed    = "failed"
+	TaskCancelled = "cancelled"
+)
+
+// ModelTask is a durable, cluster-scoped operation on one node's model files.
+type ModelTask struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+	Spec              ModelTaskSpec   `json:"spec"`
+	Status            ModelTaskStatus `json:"status,omitempty"`
+}
+
+type ModelTaskSpec struct {
+	NodeName        string `json:"nodeName"`
+	ModelKey        string `json:"modelKey"`
+	Type            string `json:"type"`
+	Path            string `json:"path"`
+	SourceRef       string `json:"sourceRef,omitempty"`
+	RetryOf         string `json:"retryOf,omitempty"`
+	CancelRequested bool   `json:"cancelRequested,omitempty"`
+}
+
+type ModelTaskStatus struct {
+	State           string       `json:"state,omitempty"`
+	Message         string       `json:"message,omitempty"`
+	Progress        int          `json:"progress,omitempty"`
+	DownloadedBytes int64        `json:"downloadedBytes,omitempty"`
+	ExpectedBytes   int64        `json:"expectedBytes,omitempty"`
+	StartedAt       *metav1.Time `json:"startedAt,omitempty"`
+	FinishedAt      *metav1.Time `json:"finishedAt,omitempty"`
+}
+
+func (s ModelTaskStatus) Terminal() bool {
+	return s.State == TaskSucceeded || s.State == TaskFailed || s.State == TaskCancelled
+}
+
+func (task *ModelTask) ToUnstructured() (*unstructured.Unstructured, error) {
+	cp := *task
+	cp.APIVersion = SchemeGroupVersion.String()
+	cp.Kind = ModelTaskGVK.Kind
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return nil, fmt.Errorf("marshal ModelTask: %w", err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal(raw, &object); err != nil {
+		return nil, fmt.Errorf("unmarshal ModelTask map: %w", err)
+	}
+	return &unstructured.Unstructured{Object: object}, nil
+}
+
+func ModelTaskFromUnstructured(u *unstructured.Unstructured) (*ModelTask, error) {
+	if u == nil {
+		return nil, fmt.Errorf("unstructured object is nil")
+	}
+	raw, err := json.Marshal(u.Object)
+	if err != nil {
+		return nil, fmt.Errorf("marshal unstructured ModelTask: %w", err)
+	}
+	var task ModelTask
+	if err := json.Unmarshal(raw, &task); err != nil {
+		return nil, fmt.Errorf("decode ModelTask: %w", err)
+	}
+	return &task, nil
+}
+
 // ToUnstructured converts a NodeModel to *unstructured.Unstructured for dynamic client usage.
 func (nm *NodeModel) ToUnstructured() (*unstructured.Unstructured, error) {
 	cp := nm.DeepCopyObjectLike()
@@ -133,6 +228,12 @@ func (nm *NodeModel) ToUnstructured() (*unstructured.Unstructured, error) {
 // DeepCopyObjectLike returns a shallow/safe copy of NodeModel without mutating the receiver.
 func (nm *NodeModel) DeepCopyObjectLike() *NodeModel {
 	cp := *nm
+	if nm.Spec.Demands != nil {
+		cp.Spec.Demands = make(map[string]SchedulingDemand, len(nm.Spec.Demands))
+		for key, demand := range nm.Spec.Demands {
+			cp.Spec.Demands[key] = demand
+		}
+	}
 	if nm.Spec.RegisteredPaths != nil {
 		cp.Spec.RegisteredPaths = make([]RegisteredLocalPath, len(nm.Spec.RegisteredPaths))
 		copy(cp.Spec.RegisteredPaths, nm.Spec.RegisteredPaths)

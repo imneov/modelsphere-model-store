@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ChevronDown,
   Copy,
-  Download,
   FolderKanban,
   MoreVertical,
   Plus,
@@ -10,7 +9,6 @@ import {
   RotateCcw,
   Search,
   Trash2,
-  XCircle,
 } from "lucide-react";
 import {
   Alert,
@@ -32,6 +30,10 @@ import {
   SelectItem,
   SelectTrigger,
   SelectValue,
+  Sheet,
+  SheetContent,
+  SheetTitle,
+  SheetDescription,
   StatusIndicator,
   Tooltip,
   TooltipContent,
@@ -44,7 +46,7 @@ import {
   formatBytes,
   formatDateTime,
   type ModelFileItem,
-  type ModelState,
+  type ModelTask,
   type ModelStoreApi,
   type NodeSummary,
   type SourceProvider,
@@ -68,64 +70,44 @@ const DEFAULT_CONFIG: StoreConfig = {
 };
 
 function stateMeta(item: ModelFileItem): { label: string; variant: StatusVariant; animated?: boolean } {
-  switch (item.state) {
+  switch (item.file.state) {
     case "ready":
       return { label: "Ready", variant: "success" };
-    case "downloading":
-      return { label: "Downloading", variant: "info", animated: true };
-    case "pending":
-      return { label: "Pending", variant: "info", animated: true };
     case "incomplete":
       return { label: "Incomplete", variant: "warning" };
-    case "failed":
-      return { label: "Failed", variant: "error" };
-    case "deleting":
-      return { label: "Deleting", variant: "warning", animated: true };
     default:
-      return { label: String(item.state), variant: "neutral" };
+      return { label: item.file.state === "absent" ? "无文件" : "待核验", variant: "neutral" };
   }
 }
 
-type StateFilterValue = "all" | "downloading" | "ready" | "incomplete" | "failed" | "deleting";
+const TASK_TYPES = { download: "下载", verify: "核验", delete: "删除" };
+const TASK_STATES = { pending: "等待执行", running: "执行中", verifying: "核验中", succeeded: "成功", cancelled: "已取消", failed: "失败" };
+
+function taskActive(task?: ModelTask): boolean {
+  return !!task && (!task.status || ["pending", "running", "verifying"].includes(task.status.state));
+}
+
+type StateFilterValue = "all" | ModelFileItem["file"]["state"];
 
 const STATE_FILTER_OPTIONS: Array<{ value: StateFilterValue; label: string }> = [
-  { value: "all", label: "全部状态" },
-  { value: "downloading", label: "下载中" },
+  { value: "all", label: "全部文件状态" },
   { value: "ready", label: "Ready" },
   { value: "incomplete", label: "Incomplete" },
-  { value: "failed", label: "Failed" },
-  { value: "deleting", label: "Deleting" },
+  { value: "unknown", label: "待核验" },
+  { value: "absent", label: "无文件" },
 ];
 
-function stateSortRank(state: ModelState): number {
-  switch (state) {
-    case "downloading":
-      return 0;
-    case "pending":
-      return 1;
-    case "deleting":
-      return 2;
-    case "failed":
-      return 3;
-    case "incomplete":
-      return 4;
-    case "ready":
-      return 5;
-    default:
-      return 6;
-  }
-}
-
-function matchesStateFilter(state: ModelState, filter: StateFilterValue): boolean {
-  if (filter === "all") return true;
-  if (filter === "downloading") return state === "downloading" || state === "pending";
-  return state === filter;
+function stateSortRank(state: ModelFileItem["file"]["state"]): number {
+  return ["unknown", "incomplete", "absent", "ready"].indexOf(state);
 }
 
 export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: ModelFileListProps) {
   const [storeConfig, setStoreConfig] = useState<StoreConfig>(DEFAULT_CONFIG);
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
   const [items, setItems] = useState<ModelFileItem[]>([]);
+  const [tasks, setTasks] = useState<ModelTask[]>([]);
+  const [history, setHistory] = useState<ModelFileItem | null>(null);
+  const [historyOpen, setHistoryOpen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
 
@@ -154,15 +136,17 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setError("");
     try {
-      const [cfg, nodeList, fileList] = await Promise.all([
+      const [cfg, nodeList, fileList, taskList] = await Promise.all([
         api.getConfig(signal).catch(() => DEFAULT_CONFIG),
         api.listNodes(signal),
         api.listModelFiles(undefined, signal),
+        api.listModelTasks(signal),
       ]);
       if (signal?.aborted) return;
       setStoreConfig(cfg);
       setNodes(nodeList);
       setItems(fileList);
+      setTasks(taskList);
     } catch (err: unknown) {
       if (signal?.aborted) return;
       setError(err instanceof Error ? err.message : "加载模型文件列表失败");
@@ -178,10 +162,10 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     return () => ctrl.abort();
   }, [loadAll]);
 
-  // Auto-poll every 5s whenever any model is actively pending/downloading/deleting.
+  // Include tasks whose files are absent so completion remains observable.
   const hasActiveJobs = useMemo(
-    () => items.some((it) => it.state === "pending" || it.state === "downloading" || it.state === "deleting"),
-    [items],
+    () => tasks.some(taskActive),
+    [tasks],
   );
   useEffect(() => {
     if (!hasActiveJobs) return;
@@ -194,11 +178,10 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const stateCounts = useMemo(() => {
     const counts: Record<StateFilterValue, number> = {
       all: 0,
-      downloading: 0,
       ready: 0,
       incomplete: 0,
-      failed: 0,
-      deleting: 0,
+      unknown: 0,
+      absent: 0,
     };
     const needle = search.trim().toLowerCase();
     for (const it of items) {
@@ -212,8 +195,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         continue;
       }
       counts.all += 1;
-      if (it.state === "downloading" || it.state === "pending") counts.downloading += 1;
-      else if (it.state in counts) counts[it.state as Exclude<StateFilterValue, "all" | "downloading">] += 1;
+      counts[it.file.state] += 1;
     }
     return counts;
   }, [items, search, nodeFilter]);
@@ -222,7 +204,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     const needle = search.trim().toLowerCase();
     const list = items.filter((it) => {
       if (nodeFilter !== "all" && it.node !== nodeFilter) return false;
-      if (!matchesStateFilter(it.state, stateFilter)) return false;
+      if (stateFilter !== "all" && it.file.state !== stateFilter) return false;
       if (!needle) return true;
       return [it.source, it.node, it.relPath, it.fullPath, it.key, it.name].some((s) =>
         s.toLowerCase().includes(needle),
@@ -230,7 +212,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     });
     if (!sort) {
       return [...list].sort((a, b) => {
-        const rankDiff = stateSortRank(a.state) - stateSortRank(b.state);
+        const rankDiff = stateSortRank(a.file.state) - stateSortRank(b.file.state);
         if (rankDiff !== 0) return rankDiff;
         const ua = a.updatedAt ?? "";
         const ub = b.updatedAt ?? "";
@@ -267,8 +249,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   );
 
   const openDeleteFor = (targets: ModelFileItem[]) => {
-    const hasOnlyActive = targets.every((t) => t.state === "pending" || t.state === "downloading");
-    setDeleteDialog({ targets, deleteDisk: !hasOnlyActive && !targets.every((t) => t.sourceType === "local-registered") });
+    setDeleteDialog({ targets, deleteDisk: !targets.some((t) => t.sourceType === "local-registered") });
   };
 
   const confirmDelete = async () => {
@@ -293,10 +274,21 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
 
   const handleRetry = async (item: ModelFileItem) => {
     try {
-      await api.retryModelFile(item.node, item.key);
+      if (!item.task) return;
+      await api.taskAction(item.task.metadata.name, "retry");
       await loadAll();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "重试下载失败");
+      setError(err instanceof Error ? err.message : "重试任务失败");
+    }
+  };
+
+  const handleAction = async (item: ModelFileItem, action: "cancel" | "verify" | "prewarm" | "release-prewarm") => {
+    try {
+      if (action === "cancel" && item.task) await api.taskAction(item.task.metadata.name, "cancel");
+      else if (action !== "cancel") await api.fileAction(item.node, item.key, action);
+      await loadAll();
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "操作失败");
     }
   };
 
@@ -368,56 +360,36 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     },
     {
       key: "state",
-      title: "状态",
-      sortable: true,
+      title: "文件 / 调度",
       width: 210,
       render: (row) => {
         const meta = stateMeta(row);
-        const rawPct =
-          row.state === "downloading" && row.expectedBytes > 0
-            ? Math.min(99, (row.downloadedBytes / row.expectedBytes) * 100)
-            : null;
-        const pctLabel =
-          rawPct === null
-            ? null
-            : rawPct > 0 && rawPct < 10
-              ? `${Math.max(0.1, Number(rawPct.toFixed(1)))}%`
-              : `${Math.round(rawPct)}%`;
         return (
           <div className="mstore:space-y-1">
-            <Tooltip>
-              <TooltipTrigger render={<div className="mstore:inline-flex mstore:items-center mstore:gap-1.5" />}>
-                <StatusIndicator variant={meta.variant} animated={meta.animated} label={meta.label} />
-                {pctLabel !== null && (
-                  <span className="mstore:font-mono mstore:text-xs mstore:text-muted-foreground">{pctLabel}</span>
-                )}
-              </TooltipTrigger>
-              {row.message && <TooltipContent>{row.message}</TooltipContent>}
-            </Tooltip>
-            {row.state === "downloading" && (
-              <>
-                <div className="mstore:h-1.5 mstore:w-36 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
-                  {rawPct !== null ? (
-                    <div
-                      className="mstore:h-full mstore:rounded-full mstore:bg-primary mstore:transition-all"
-                      style={{ width: `${Math.max(rawPct, row.downloadedBytes > 0 ? 2 : 0)}%` }}
-                    />
-                  ) : (
-                    <div className="mstore-progress-indeterminate mstore:h-full mstore:rounded-full mstore:bg-primary" />
-                  )}
-                </div>
-                <div className="mstore:font-mono mstore:text-[11px] mstore:text-muted-foreground">
-                  {row.expectedBytes > 0
-                    ? `${formatBytes(row.downloadedBytes)} / ${formatBytes(row.expectedBytes)}`
-                    : row.downloadedBytes > 0
-                      ? `已下载 ${formatBytes(row.downloadedBytes)}`
-                      : "准备下载…"}
-                </div>
-              </>
-            )}
+            <StatusIndicator variant={meta.variant} label={meta.label} />
+            <div className="mstore:text-xs mstore:text-muted-foreground">{row.file.message}</div>
+            <div className="mstore:text-xs">{row.eligible ? "可调度 · ready 标签已发布" : "不可调度 · 无 ready 标签"}</div>
+            {row.eligible && <div className="mstore:break-all mstore:font-mono mstore:text-xs">{storeConfig.labelPrefix}/{row.key}=ready</div>}
           </div>
         );
       },
+    },
+    {
+      key: "task",
+      title: "最近任务",
+      width: 240,
+      render: (row) => row.task ? (
+        <div className="mstore:space-y-1">
+          <div className="mstore:text-sm">{TASK_TYPES[row.task.spec.type]} · {TASK_STATES[row.task.status?.state ?? "pending"]}{row.task.spec.cancelRequested && taskActive(row.task) ? " · 正在取消" : ""}</div>
+          <button className="mstore:break-all mstore:text-left mstore:font-mono mstore:text-xs mstore:text-primary" onClick={() => { setHistory(row); setHistoryOpen(true); }}>{row.task.metadata.name}</button>
+          {row.task.status?.progress !== undefined && <div className="mstore:text-xs">{row.task.status.progress.toFixed(1)}%</div>}
+          {taskActive(row.task) && <div className="mstore:h-1.5 mstore:w-36 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
+            <div className={row.task.status?.progress === undefined ? "mstore-progress-indeterminate mstore:h-full mstore:bg-primary" : "mstore:h-full mstore:bg-primary"} style={row.task.status?.progress === undefined ? undefined : { width: `${row.task.status.progress}%` }} />
+          </div>}
+          {!!row.task.status?.downloadedBytes && <div className="mstore:text-xs">{formatBytes(row.task.status.downloadedBytes)} / {formatBytes(row.task.status.expectedBytes)}</div>}
+          <div className="mstore:break-words mstore:text-xs mstore:text-muted-foreground">{row.task.status?.message}</div>
+        </div>
+      ) : <span className="mstore:text-muted-foreground">无任务</span>,
     },
     {
       key: "relPath",
@@ -445,19 +417,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       title: "文件大小",
       sortable: true,
       width: 140,
-      render: (row) => {
-        if (row.state === "downloading") {
-          const shown = row.expectedBytes > 0 ? row.expectedBytes : row.downloadedBytes;
-          return (
-            <span className="mstore:font-mono mstore:text-xs">
-              {row.expectedBytes > 0 && row.downloadedBytes > 0
-                ? `${formatBytes(row.downloadedBytes)} / ${formatBytes(row.expectedBytes)}`
-                : formatBytes(shown)}
-            </span>
-          );
-        }
-        return <span className="mstore:font-mono mstore:text-xs">{formatBytes(row.sizeBytes)}</span>;
-      },
+      render: (row) => <span className="mstore:font-mono mstore:text-xs">{formatBytes(row.sizeBytes)}</span>,
     },
     {
       key: "createdAt",
@@ -478,7 +438,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       hideable: false,
       render: (row) => (
         <div className="mstore:flex mstore:items-center mstore:gap-1">
-          {row.state === "ready" && onDeployModel && (
+          {row.eligible && !taskActive(row.task) && onDeployModel && (
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -496,7 +456,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
               <TooltipContent>在该节点部署推理服务（自动锁定节点并填入模型路径）</TooltipContent>
             </Tooltip>
           )}
-          {(row.state === "downloading" || row.state === "pending") && (
+          {row.task && ["failed", "cancelled"].includes(row.task.status?.state ?? "") && canCreate && (
             <Tooltip>
               <TooltipTrigger
                 render={
@@ -504,32 +464,14 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                     variant="ghost"
                     size="icon"
                     className="mstore:size-7"
-                    aria-label="下载状态"
-                    onClick={() => copy(row.message || `${row.downloadedBytes} bytes`)}
-                  />
-                }
-              >
-                <Download className="mstore:size-3.5 mstore:text-primary" />
-              </TooltipTrigger>
-              <TooltipContent>{row.message || "正在下载中"}</TooltipContent>
-            </Tooltip>
-          )}
-          {row.state === "failed" && canCreate && (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="mstore:size-7"
-                    aria-label="重试下载"
+                    aria-label="重试任务"
                     onClick={() => handleRetry(row)}
                   />
                 }
               >
                 <RotateCcw className="mstore:size-3.5" />
               </TooltipTrigger>
-              <TooltipContent>重试下载</TooltipContent>
+              <TooltipContent>重试任务</TooltipContent>
             </Tooltip>
           )}
           <DropdownMenu>
@@ -545,21 +487,34 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 <Copy className="mstore:mr-2 mstore:size-3.5" />
                 复制完整路径
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => copy(`${storeConfig.labelPrefix}/${row.key}=${row.state}`)}>
+              <DropdownMenuItem onClick={() => copy(row.eligible ? `${storeConfig.labelPrefix}/${row.key}=ready` : "未发布 ready 标签")}>
                 <Copy className="mstore:mr-2 mstore:size-3.5" />
                 复制节点标签
               </DropdownMenuItem>
-              {row.state === "ready" && onDeployModel && (
+              {row.eligible && !taskActive(row.task) && onDeployModel && (
                 <DropdownMenuItem onClick={() => onDeployModel(row)}>
                   <Rocket className="mstore:mr-2 mstore:size-3.5" />
                   使用此模型部署
                 </DropdownMenuItem>
               )}
-              {row.state === "failed" && canCreate && (
+              {row.task && ["failed", "cancelled"].includes(row.task.status?.state ?? "") && canCreate && (
                 <DropdownMenuItem onClick={() => handleRetry(row)}>
                   <RotateCcw className="mstore:mr-2 mstore:size-3.5" />
-                  重试下载
+                  重试任务
                 </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onClick={() => { setHistory(row); setHistoryOpen(true); }}>任务历史</DropdownMenuItem>
+              {canCreate && !taskActive(row.task) && (
+                <DropdownMenuItem onClick={() => handleAction(row, "verify")}>重新核验文件</DropdownMenuItem>
+              )}
+              {canCreate && (
+                <>
+                  <DropdownMenuItem onClick={() => handleAction(row, "prewarm")}>请求预热</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => handleAction(row, "release-prewarm")}>释放预热需求</DropdownMenuItem>
+                </>
+              )}
+              {canCreate && taskActive(row.task) && !row.task?.spec.cancelRequested && (
+                <DropdownMenuItem onClick={() => handleAction(row, "cancel")}>取消当前任务</DropdownMenuItem>
               )}
               {canDelete && (
                 <>
@@ -568,17 +523,8 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                     variant="destructive"
                     onClick={() => openDeleteFor([row])}
                   >
-                    {row.state === "downloading" || row.state === "pending" ? (
-                      <>
-                        <XCircle className="mstore:mr-2 mstore:size-3.5" />
-                        取消下载
-                      </>
-                    ) : (
-                      <>
-                        <Trash2 className="mstore:mr-2 mstore:size-3.5" />
-                        删除模型文件…
-                      </>
-                    )}
+                    <Trash2 className="mstore:mr-2 mstore:size-3.5" />
+                    删除模型文件…
                   </DropdownMenuItem>
                 </>
               )}
@@ -721,6 +667,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 </DropdownMenu>
               )}
 
+              <Button variant="outline" onClick={() => { setHistory(null); setHistoryOpen(true); }}>任务历史</Button>
               {canDelete && (
                 <Button
                   variant="outline"
@@ -767,12 +714,40 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         onCreated={() => {
           setPage(1);
           setSearch("");
-          if (stateFilter !== "all" && stateFilter !== "downloading") {
+          if (stateFilter !== "all") {
             setStateFilter("all");
           }
           void loadAll();
         }}
       />
+
+      <Sheet dismissible open={historyOpen} onOpenChange={setHistoryOpen}>
+        <SheetContent className="mstore:overflow-y-auto">
+          <SheetTitle>任务历史</SheetTitle>
+          <SheetDescription>{history ? `${history.node} · ${history.fullPath}` : "所有节点的任务记录，包括已移除的模型文件"}</SheetDescription>
+          <div className="mstore:mt-4 mstore:space-y-3">
+            {tasks.filter((task) => !history || (task.spec.nodeName === history.node && task.spec.modelKey === history.key))
+              .sort((a, b) => (b.metadata.creationTimestamp ?? "").localeCompare(a.metadata.creationTimestamp ?? ""))
+              .map((task) => (
+                <div key={task.metadata.name} className="mstore:space-y-1 mstore:rounded-md mstore:border mstore:p-3 mstore:text-sm">
+                  <div>{TASK_TYPES[task.spec.type]} · {TASK_STATES[task.status?.state ?? "pending"]}</div>
+                  <div className="mstore:text-xs">{task.spec.nodeName} · {task.spec.modelKey}</div>
+                  <div className="mstore:break-all mstore:font-mono mstore:text-xs">{task.metadata.name}</div>
+                  <div className="mstore:text-xs mstore:text-muted-foreground">{formatDateTime(task.metadata.creationTimestamp)}</div>
+                  <div className="mstore:break-all mstore:text-xs">{task.spec.path}</div>
+                  {task.spec.retryOf && <div className="mstore:break-all mstore:text-xs">重试自 {task.spec.retryOf}</div>}
+                  {task.status?.progress !== undefined && <div>{task.status.progress.toFixed(1)}%</div>}
+                  <div className="mstore:break-words">{task.status?.message}</div>
+                  {canCreate && taskActive(task) && !task.spec.cancelRequested &&
+                    <Button variant="outline" onClick={() => { void api.taskAction(task.metadata.name, "cancel").then(() => loadAll()).catch((err: unknown) => setError(err instanceof Error ? err.message : "取消失败")); }}>取消任务</Button>}
+                  {canCreate && ["failed", "cancelled"].includes(task.status?.state ?? "") && !taskActive(items.find((item) => item.node === task.spec.nodeName && item.key === task.spec.modelKey)?.task) &&
+                    <Button variant="outline" onClick={() => { void api.taskAction(task.metadata.name, "retry").then(() => loadAll()).catch((err: unknown) => setError(err instanceof Error ? err.message : "重试失败")); }}>重试任务</Button>}
+                </div>
+              ))}
+            {!tasks.some((task) => !history || (task.spec.nodeName === history.node && task.spec.modelKey === history.key)) && <p>暂无任务记录</p>}
+          </div>
+        </SheetContent>
+      </Sheet>
 
       <ConfirmDialog
         open={!!deleteDialog}
@@ -780,12 +755,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
           if (!open) setDeleteDialog(null);
         }}
         tone="destructive"
-        title={
-          deleteDialog?.targets.length === 1 &&
-          (deleteDialog.targets[0].state === "downloading" || deleteDialog.targets[0].state === "pending")
-            ? "取消模型下载"
-            : "删除模型文件"
-        }
+        title="删除模型文件"
         description={
           deleteDialog ? (
             <div className="mstore:space-y-3">
@@ -799,9 +769,9 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                   </Badge>
                 ))}
               </div>
-              {deleteDialog.targets.every((t) => t.sourceType === "local-registered") ? (
+              {deleteDialog.targets.some((t) => t.sourceType === "local-registered") ? (
                 <p className="mstore:text-sm mstore:text-muted-foreground">
-                  此操作仅注销外部目录记录并移除节点标签，不会删除主机上的模型文件。
+                  包含外部注册目录，本次仅注销记录并移除节点标签，不会删除主机上的模型文件。
                 </p>
               ) : <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-border mstore:p-2.5 mstore:text-xs">
                 <Checkbox
@@ -813,10 +783,15 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 <span>
                   <strong className="mstore:block mstore:text-foreground">同时删除节点磁盘上的模型文件</strong>
                   <span className="mstore:text-muted-foreground">
-                    勾选后会给节点打上 deleting 标签并清理对应权重目录；不勾选则仅取消下载/移除标签，保留已有权重文件。
+                    勾选后创建删除任务并清理对应权重目录；不勾选则仅移除登记和调度需求，保留已有权重文件。
                   </span>
                 </span>
               </label>}
+              {deleteDialog.targets.some((t) => taskActive(t.task)) && (
+                <p className="mstore:text-sm mstore:text-muted-foreground">
+                  正在执行的任务会先被取消。选择删除磁盘文件时，删除任务等待取消完成后再清理目录；任务记录保留在历史中。
+                </p>
+              )}
             </div>
           ) : undefined
         }

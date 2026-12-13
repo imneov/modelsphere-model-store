@@ -1,0 +1,114 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: modeltasks.model.modelsphere.dev
+spec:
+  group: model.modelsphere.dev
+  names:
+    kind: ModelTask
+    listKind: ModelTaskList
+    plural: modeltasks
+    singular: modeltask
+    shortNames: [mt]
+  scope: Cluster
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Node
+          type: string
+          jsonPath: .spec.nodeName
+        - name: Model
+          type: string
+          jsonPath: .spec.modelKey
+        - name: Type
+          type: string
+          jsonPath: .spec.type
+        - name: State
+          type: string
+          jsonPath: .status.state
+        - name: Progress
+          type: integer
+          jsonPath: .status.progress
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: [spec]
+          properties:
+            apiVersion:
+              type: string
+            kind:
+              type: string
+            metadata:
+              type: object
+            spec:
+              type: object
+              required: [nodeName, modelKey, type, path]
+              properties:
+                nodeName:
+                  type: string
+                  minLength: 1
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: nodeName is immutable
+                modelKey:
+                  type: string
+                  minLength: 1
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: modelKey is immutable
+                type:
+                  type: string
+                  enum: [download, verify, delete]
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: type is immutable
+                path:
+                  type: string
+                  minLength: 1
+                  x-kubernetes-validations:
+                    - rule: self == oldSelf
+                      message: path is immutable
+                sourceRef:
+                  type: string
+                retryOf:
+                  type: string
+                cancelRequested:
+                  type: boolean
+              x-kubernetes-validations:
+                - rule: "has(self.sourceRef) == has(oldSelf.sourceRef) && (!has(self.sourceRef) || self.sourceRef == oldSelf.sourceRef)"
+                  message: sourceRef is immutable
+                - rule: "has(self.retryOf) == has(oldSelf.retryOf) && (!has(self.retryOf) || self.retryOf == oldSelf.retryOf)"
+                  message: retryOf is immutable
+            status:
+              type: object
+              properties:
+                state:
+                  type: string
+                  enum: [pending, running, verifying, succeeded, failed, cancelled]
+                message:
+                  type: string
+                progress:
+                  type: integer
+                  minimum: 0
+                  maximum: 100
+                downloadedBytes:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                expectedBytes:
+                  type: integer
+                  format: int64
+                  minimum: 0
+                startedAt:
+                  type: string
+                  format: date-time
+                finishedAt:
+                  type: string
+                  format: date-time

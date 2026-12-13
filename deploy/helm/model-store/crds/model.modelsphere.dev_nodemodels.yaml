@@ -48,6 +48,22 @@ spec:
             spec:
               type: object
               properties:
+                demands:
+                  type: object
+                  additionalProperties:
+                    type: object
+                    properties:
+                      serviceReferences:
+                        type: integer
+                        minimum: 0
+                      deploymentPlanned:
+                        type: boolean
+                      prewarmRequested:
+                        type: boolean
+                      wakeOnDemand:
+                        type: boolean
+                      evict:
+                        type: boolean
                 registeredPaths:
                   type: array
                   items:
@@ -107,13 +123,22 @@ spec:
                         type: string
                       state:
                         type: string
-                        enum:
-                          - pending
-                          - downloading
-                          - ready
-                          - incomplete
-                          - failed
-                          - deleting
+                        description: Legacy lifecycle projection. New clients use file and scheduling.
+                      file:
+                        type: object
+                        properties:
+                          state:
+                            type: string
+                          message:
+                            type: string
+                      scheduling:
+                        type: object
+                        properties:
+                          eligible:
+                            type: boolean
+                          graceUntil:
+                            type: string
+                            format: date-time
                       source:
                         type: string
                       revision:

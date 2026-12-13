@@ -160,3 +160,86 @@ func TestScanExternalPathDirectAndUnavailable(t *testing.T) {
 		}
 	}
 }
+
+func TestInspectRegistrationStatesAndHostIdentity(t *testing.T) {
+	root, hostRoot := t.TempDir(), t.TempDir()
+	cfg := config.Default()
+	cfg.ModelDirs = []string{root}
+	cfg.Completeness.RequireStableWindow = config.Duration{Duration: 0}
+	sc := New(cfg, nil)
+	ready := filepath.Join(root, "ready")
+	writeFileWithAge(t, filepath.Join(ready, "model.gguf"), []byte("weights"), time.Minute)
+	empty := filepath.Join(root, "empty")
+	if err := os.Mkdir(empty, 0755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(ready, "model.gguf")
+	for _, tc := range []struct {
+		path  string
+		state v1alpha1.ModelState
+	}{
+		{ready, v1alpha1.StateReady},
+		{empty, v1alpha1.StateIncomplete},
+		{file, v1alpha1.StateIncomplete},
+		{filepath.Join(root, "missing"), "absent"},
+		{filepath.Join(t.TempDir(), "unmounted"), "unknown"},
+	} {
+		got := sc.InspectRegistration(tc.path, "registered-key", "display-name")
+		if got.State != tc.state || got.FullPath != tc.path || got.Key != "registered-key" || got.Name != "display-name" {
+			t.Fatalf("InspectRegistration(%s): %+v, want %s", tc.path, got, tc.state)
+		}
+	}
+	// Same-path extra mounts are inspected even without HostRootPath.
+	external := filepath.Join(t.TempDir(), "external")
+	writeFileWithAge(t, filepath.Join(external, "model.gguf"), []byte("weights"), time.Minute)
+	if got := sc.InspectRegistration(external, "key", "model"); got.State != v1alpha1.StateReady {
+		t.Fatalf("direct extra mount: %+v", got)
+	}
+	cfg.HostRootPath = hostRoot
+	hostPath := filepath.Join(t.TempDir(), "host-only")
+	writeFileWithAge(t, filepath.Join(hostRoot, hostPath, "model.gguf"), []byte("weights"), time.Minute)
+	got := sc.InspectRegistration(hostPath, "key", "model")
+	if got.State != v1alpha1.StateReady || got.FullPath != hostPath || got.RootDir != filepath.Dir(hostPath) {
+		t.Fatalf("host-root mount changed host identity: %+v", got)
+	}
+	if got := sc.InspectRegistration(hostPath+"-missing", "key", "model"); got.State != "absent" {
+		t.Fatalf("host-root confirmed missing path: %+v", got)
+	}
+	cfg.HostRootPath = filepath.Join(t.TempDir(), "unmounted-root")
+	if got := sc.InspectRegistration(hostPath, "key", "model"); got.State != "unknown" {
+		t.Fatalf("unmounted host root must not report absent: %+v", got)
+	}
+}
+
+func TestInspectRegistrationReadErrorsAreUnknown(t *testing.T) {
+	root := t.TempDir()
+	cfg := config.Default()
+	cfg.ModelDirs = []string{root}
+	cfg.Completeness.RequireStableWindow = config.Duration{Duration: 0}
+	sc := New(cfg, nil)
+	// A symlink loop provides a real filesystem read error even when tests run as root.
+	loop := filepath.Join(root, "loop")
+	if err := os.Symlink("loop", loop); err != nil {
+		t.Fatal(err)
+	}
+	if got := sc.InspectRegistration(loop, "key", "model"); got.State != "unknown" || got.Message == "" {
+		t.Fatalf("stat failure: %+v", got)
+	}
+	model := filepath.Join(root, "model")
+	writeFileWithAge(t, filepath.Join(model, "config.json"), []byte(`{}`), time.Minute)
+	index := "model.safetensors.index.json"
+	if err := os.Symlink(index, filepath.Join(model, index)); err != nil {
+		t.Fatal(err)
+	}
+	if got := sc.InspectRegistration(model, "key", "model"); got.State != "unknown" || got.Message == "" {
+		t.Fatalf("index read failure: %+v", got)
+	}
+	// Invalid JSON is a confirmed incomplete model, not an inaccessible filesystem.
+	if err := os.Remove(filepath.Join(model, index)); err != nil {
+		t.Fatal(err)
+	}
+	writeFileWithAge(t, filepath.Join(model, index), []byte(`{`), time.Minute)
+	if got := sc.InspectRegistration(model, "key", "model"); got.State != v1alpha1.StateIncomplete {
+		t.Fatalf("malformed index: %+v", got)
+	}
+}

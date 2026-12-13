@@ -32,6 +32,10 @@ export interface RecipeRef {
 }
 
 export interface ModelFileItem {
+  file: { state: "unknown" | "absent" | "ready" | "incomplete"; message?: string };
+  task?: ModelTask;
+  eligible: boolean;
+  label?: string;
   matchedRecipe?: RecipeRef;
   id: string;
   key: string;
@@ -51,6 +55,12 @@ export interface ModelFileItem {
   message?: string;
   createdAt?: string;
   updatedAt?: string;
+}
+
+export interface ModelTask {
+  metadata: { name: string; creationTimestamp?: string };
+  spec: { nodeName: string; modelKey: string; type: "download" | "verify" | "delete"; path: string; sourceRef?: string; retryOf?: string; cancelRequested?: boolean };
+  status?: { state: "pending" | "running" | "verifying" | "succeeded" | "cancelled" | "failed"; message?: string; progress?: number; downloadedBytes?: number; expectedBytes?: number };
 }
 
 export interface HubModel {
@@ -96,6 +106,7 @@ export interface StoreConfig {
 }
 
 export interface CreateModelFileRequest {
+  prewarm?: boolean;
   source: SourceProvider;
   repo?: string;
   localPath?: string;
@@ -110,6 +121,9 @@ export interface CreateModelFileRequest {
 export type Transport = (path: string, init?: RequestInit) => Promise<Response>;
 
 export interface ModelStoreApi {
+  listModelTasks: (signal?: AbortSignal) => Promise<ModelTask[]>;
+  taskAction: (name: string, action: "retry" | "cancel") => Promise<void>;
+  fileAction: (node: string, key: string, action: "verify" | "prewarm" | "release-prewarm") => Promise<void>;
   getConfig: (signal?: AbortSignal) => Promise<StoreConfig>;
   listNodes: (signal?: AbortSignal) => Promise<NodeSummary[]>;
   listModelFiles: (params?: { node?: string; q?: string; state?: string }, signal?: AbortSignal) => Promise<ModelFileItem[]>;
@@ -157,6 +171,16 @@ export function createApi(transport: Transport, base = API_BASE): ModelStoreApi 
   };
 
   return {
+    listModelTasks: async (signal) => {
+      const data = await jsonFetch<{ items: ModelTask[] }>("/model-tasks", { signal });
+      return data.items;
+    },
+    taskAction: async (name, action) => {
+      await jsonFetch(`/model-tasks/${encodeURIComponent(name)}/${action}`, { method: "POST" });
+    },
+    fileAction: async (node, key, action) => {
+      await jsonFetch(`/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}/${action === "release-prewarm" ? "prewarm" : action}`, { method: action === "release-prewarm" ? "DELETE" : "POST" });
+    },
     getConfig: (signal) => jsonFetch<StoreConfig>("/config", { signal }),
     listNodes: async (signal) => {
       const data = await jsonFetch<{ items: NodeSummary[] }>("/nodes", { signal });

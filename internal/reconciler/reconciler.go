@@ -111,52 +111,56 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, bgCtx context.Context) e
 	}
 
 	diskSnap := r.scanner.Scan()
+	var inventory v1alpha1.NodeModel
 	if r.dynClient != nil {
-		u, err := r.dynClient.Resource(v1alpha1.NodeModelGVR).Get(ctx, r.nodeName, metav1.GetOptions{})
-		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("get NodeModel %q registered paths: %w", r.nodeName, err)
+		u, getErr := r.dynClient.Resource(v1alpha1.NodeModelGVR).Get(ctx, r.nodeName, metav1.GetOptions{})
+		if getErr != nil && !apierrors.IsNotFound(getErr) {
+			return fmt.Errorf("get NodeModel %q registered paths: %w", r.nodeName, getErr)
 		}
-		if err == nil {
+		if getErr == nil {
 			nm, err := v1alpha1.NodeModelFromUnstructured(u)
 			if err != nil {
 				return err
 			}
-			for _, registered := range nm.Spec.RegisteredPaths {
-				if _, exists := diskSnap.Models[registered.Key]; exists {
-					continue
-				}
-				name := registered.Name
-				if name == "" {
-					name = filepath.Base(registered.Path)
-				}
-				dm, accessible := r.scanner.ScanExternalPath(registered.Path, registered.Key, name)
-				if !accessible {
-					dm = scanner.DiskModel{
-						Key: registered.Key, Name: name, RelPath: name,
-						RootDir: filepath.Dir(registered.Path), FullPath: registered.Path,
-						State: v1alpha1.StateReady, Format: "local-registered",
-						Message: "Registered external local directory (outside agent modelDirs mount)",
-					}
-					if registered.AddedAt != nil {
-						dm.LastModified = registered.AddedAt.Time
-					}
-				}
-				diskSnap.Models[registered.Key] = dm
+			inventory = *nm
+		}
+		for _, rp := range inventory.Spec.RegisteredPaths {
+			if dm, ok := diskSnap.Models[rp.Key]; ok && dm.FullPath == rp.Path {
+				continue
 			}
+			name := rp.Name
+			if name == "" {
+				name = filepath.Base(rp.Path)
+			}
+			diskSnap.Models[rp.Key] = r.scanner.InspectRegistration(rp.Path, rp.Key, name)
 		}
 	}
 
-	// Process label-driven download/delete/cancel intents before merging final state.
+	tasks, err := r.nodeTasks(ctx)
+	if err != nil {
+		return err
+	}
 	if r.downloads != nil && r.cfg.DownloaderEnabled() {
 		r.processNodeLabelIntents(bgCtx, node, &diskSnap)
+	}
+	if err := r.processTasks(ctx, bgCtx, node, &diskSnap, tasks); err != nil {
+		return err
 	}
 
 	var jobs map[string]downloader.JobSnapshot
 	if r.downloads != nil {
 		jobs = r.downloads.Snapshot()
+		for key, job := range jobs {
+			if job.TaskName != "" {
+				delete(jobs, key)
+			}
+		}
 	}
-
-	merged := MergeState(r.nodeName, r.cfg.LabelPrefix, diskSnap, jobs, time.Now())
+	now := time.Now()
+	merged := MergeState(r.nodeName, r.cfg.LabelPrefix, diskSnap, jobs, now)
+	if r.dynClient != nil {
+		r.applyScheduling(node, &inventory, tasks, &merged, now)
+	}
 
 	if err := r.syncNodeLabels(ctx, node, merged.DesiredLabels); err != nil {
 		return fmt.Errorf("sync node labels: %w", err)
@@ -191,6 +195,9 @@ func (r *Reconciler) processNodeLabelIntents(bgCtx context.Context, node *corev1
 
 	// 1. Handle explicit cancel / failed label clearing when user removed the label from the Node.
 	for k, job := range jobs {
+		if job.TaskName != "" {
+			continue
+		}
 		_, labelPresent := owned[k]
 		if !labelPresent {
 			switch job.State {
@@ -206,6 +213,9 @@ func (r *Reconciler) processNodeLabelIntents(bgCtx context.Context, node *corev1
 
 	// 2. Handle pending / downloading (restart recovery) / deleting labels on the Node.
 	for k, val := range owned {
+		if jobs[k].TaskName != "" {
+			continue
+		}
 		switch v1alpha1.ModelState(val) {
 		case v1alpha1.StateDeleting:
 			dm, hasDisk := diskSnap.Models[k]

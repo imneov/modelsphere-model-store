@@ -106,6 +106,10 @@ func MergeState(
 			downloadingCount++
 		}
 
+		entry.File = v1alpha1.FileStatus{State: "absent"}
+		if hasDisk {
+			entry.File = v1alpha1.FileStatus{State: string(dm.State), Message: dm.Message}
+		}
 		desiredLabels[labelkey.FullKey(labelPrefix, k)] = string(entry.State)
 		entries = append(entries, entry)
 	}

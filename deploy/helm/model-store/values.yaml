@@ -41,6 +41,8 @@ config:
   hostRootPath: ""
   labelPrefix: model.modelsphere.dev
   scanInterval: 60s
+  # Retain scheduling eligibility after the last active demand disappears.
+  labelGracePeriod: 0s
   debounceInterval: 3s
   maxDepth: 2
   defaultCatalogScheme: ms

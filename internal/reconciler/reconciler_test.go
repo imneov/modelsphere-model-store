@@ -84,6 +84,7 @@ func TestReconcilerEndToEndPhase1AndPhase2(t *testing.T) {
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		scheme,
 		map[schema.GroupVersionResource]string{
+			v1alpha1.ModelTaskGVR:   "ModelTaskList",
 			v1alpha1.NodeModelGVR:   "NodeModelList",
 			v1alpha1.ModelSourceGVR: "ModelSourceList",
 		},
@@ -103,6 +104,17 @@ func TestReconcilerEndToEndPhase1AndPhase2(t *testing.T) {
 	ctx := context.Background()
 
 	// --- Phase 1: Disk scan -> Node label + NodeModel CR with OwnerReference -> Node ---
+	nmSeed := &v1alpha1.NodeModel{ObjectMeta: metav1.ObjectMeta{Name: "gpu-node-01"},
+		Spec: v1alpha1.NodeModelSpec{Demands: map[string]v1alpha1.SchedulingDemand{
+			"qwen32": {PrewarmRequested: true}, "ds-flash": {DeploymentPlanned: true},
+		}}}
+	seed, err := nmSeed.ToUnstructured()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dynClient.Resource(v1alpha1.NodeModelGVR).Create(ctx, seed, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
 	if err := rec.ReconcileOnce(ctx, ctx); err != nil {
 		t.Fatalf("Phase 1 ReconcileOnce failed: %v", err)
 	}
@@ -235,14 +247,15 @@ func TestReconcilerRegisteredExternalPaths(t *testing.T) {
 					Name:            node.Name,
 					OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Node", Name: node.Name, UID: "old-node-uid"}},
 				},
-				Spec: v1alpha1.NodeModelSpec{RegisteredPaths: []v1alpha1.RegisteredLocalPath{registered}},
+				Spec: v1alpha1.NodeModelSpec{RegisteredPaths: []v1alpha1.RegisteredLocalPath{registered},
+					Demands: map[string]v1alpha1.SchedulingDemand{registered.Key: {PrewarmRequested: true}}},
 			}
 			u, err := nm.ToUnstructured()
 			if err != nil {
 				t.Fatal(err)
 			}
 			kubeClient := kubefake.NewSimpleClientset(node)
-			dynClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), u)
+			dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.ModelTaskGVR: "ModelTaskList"}, u)
 			rec := New(node.Name, cfg, kubeClient, dynClient, scanner.New(cfg, nil), nil, nil)
 			if err := rec.ReconcileOnce(ctx, ctx); err != nil {
 				t.Fatal(err)
@@ -261,25 +274,29 @@ func TestReconcilerRegisteredExternalPaths(t *testing.T) {
 			if len(got.OwnerReferences) != 1 || got.OwnerReferences[0].UID != node.UID {
 				t.Fatalf("owner was not refreshed: %+v", got.OwnerReferences)
 			}
-			if len(got.Status.Models) != 1 || got.Status.ReadyCount != 1 {
-				t.Fatalf("expected one ready model, got %+v", got.Status)
+			if len(got.Status.Models) != 1 {
+				t.Fatalf("expected one registered model, got %+v", got.Status)
 			}
 			entry := got.Status.Models[0]
-			if scenario == "unmounted" {
-				if entry.Source != "local-registered" || entry.Format != "local-registered" ||
-					entry.Message != "Registered external local directory (outside agent modelDirs mount)" ||
-					entry.LastModified == nil || !entry.LastModified.Equal(&addedAt) {
-					t.Fatalf("unexpected unmounted registration: %+v", entry)
+			if scenario == "unmounted" || scenario == "existing-scan" {
+				if entry.File.State != "unknown" || entry.FullPath != registered.Path || got.Status.ReadyCount != 0 || entry.Scheduling.Eligible {
+					t.Fatalf("unverified registration or wrong-path alias reported ready: %+v", entry)
 				}
-			} else if entry.Source != "local" || entry.Format != "safetensors" || entry.FileCount != 2 || entry.SizeBytes != 9 {
+				gotNode, err := kubeClient.CoreV1().Nodes().Get(ctx, node.Name, metav1.GetOptions{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, exists := gotNode.Labels[cfg.LabelPrefix+"/"+registered.Key]; exists {
+					t.Fatal("unverified path advertised")
+				}
+				return
+			}
+			if got.Status.ReadyCount != 1 || entry.Source != "local" || entry.Format != "safetensors" || entry.FileCount != 2 || entry.SizeBytes != 9 {
 				t.Fatalf("real disk completeness was not reported: %+v", entry)
 			}
 			wantPath, wantName := registered.Path, registered.Name
 			if wantName == "" {
 				wantName = filepath.Base(registered.Path)
-			}
-			if scenario == "existing-scan" {
-				wantPath, wantName = inspectedPath, registered.Key
 			}
 			if entry.FullPath != wantPath || entry.RootDir != filepath.Dir(wantPath) || entry.Name != wantName || entry.RelPath != wantName {
 				t.Fatalf("wrong model identity or path: %+v", entry)

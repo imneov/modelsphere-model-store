@@ -15,6 +15,7 @@ import {
   AlertDescription,
   Badge,
   Button,
+  Checkbox,
   Input,
   Label,
   LoadingBlock,
@@ -104,6 +105,7 @@ export function AddModelFileModal({
   const [localName, setLocalName] = useState("");
   const [nameTouched, setNameTouched] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [prewarm, setPrewarm] = useState(false);
   const [submitError, setSubmitError] = useState("");
   const searchInputRef = useRef<HTMLInputElement>(null);
   const isHubSource = source === "modelscope" || source === "huggingface";
@@ -112,6 +114,7 @@ export function AddModelFileModal({
     if (open) {
       setSource(storeConfig.downloaderEnabled ? initialSource : "local");
       setSubmitError("");
+      setPrewarm(false);
       setLocalPath("");
       setLocalName("");
       setNameTouched(false);
@@ -305,12 +308,14 @@ export function AddModelFileModal({
         source === "local"
           ? {
               source,
+              prewarm,
               nodes: [selectedNode],
               localPath: cleanLocalPath,
               ...(localModelName ? { name: localModelName } : {}),
             }
           : {
               source,
+              prewarm,
               repo: activeRepo.trim(),
               nodes: [selectedNode],
               targetDir,
@@ -506,7 +511,7 @@ export function AddModelFileModal({
                         ["模型标识", localModelName || "未填写"],
                         [
                           "节点标签",
-                          `${storeConfig.labelPrefix}/${previewLabelKey(localModelName)}=ready`,
+                          `${storeConfig.labelPrefix}/${previewLabelKey(localModelName)}（核验通过且有调度需求后发布）`,
                         ],
                         ["来源类型", "Local (手动添加)"],
                         [
@@ -837,6 +842,10 @@ export function AddModelFileModal({
             )}
           </div>
           <footer className="mstore-sheet-footer">
+            <label className="mstore:mr-auto mstore:flex mstore:items-center mstore:gap-2 mstore:text-sm">
+              <Checkbox checked={prewarm} onCheckedChange={(value) => setPrewarm(value === true)} />
+              预热此模型，核验就绪后发布调度标签
+            </label>
             <SheetCancelButton disabled={submitting}>取消</SheetCancelButton>
             <Button onClick={handleSave} disabled={submitting}>
               {submitting

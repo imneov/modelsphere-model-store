@@ -26,6 +26,29 @@ modelDir: /data/model
 	}
 }
 
+func TestLabelGracePeriod(t *testing.T) {
+	for _, tc := range []struct {
+		yaml string
+		want time.Duration
+	}{
+		{"", 0},
+		{"labelGracePeriod: 0s", 0},
+		{"labelGracePeriod: 2m", 2 * time.Minute},
+	} {
+		cfg, err := Parse([]byte(tc.yaml))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.ApplyDefaults()
+		if cfg.LabelGracePeriod.Duration != tc.want {
+			t.Fatalf("grace = %v, want %v", cfg.LabelGracePeriod.Duration, tc.want)
+		}
+	}
+	if _, err := Parse([]byte("labelGracePeriod: -1s")); err == nil {
+		t.Fatal("negative grace period was accepted")
+	}
+}
+
 func TestValidateRejectsUnsafeStagingAndRelativeModelDir(t *testing.T) {
 	if _, err := Parse([]byte(`modelDir: relative/path`)); err == nil {
 		t.Fatalf("expected error for relative modelDir")
