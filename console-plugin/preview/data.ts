@@ -130,6 +130,8 @@ let demoItems: ModelFileItem[] = [
     sourceType: "modelscope",
     node: "rg-member",
     state: "downloading",
+    file: { state: "absent" },
+    eligible: false,
     relPath: "xing4.1-preview",
     rootDir: "/data/model",
     fullPath: "/data/model/xing4.1-preview",
@@ -149,6 +151,8 @@ let demoItems: ModelFileItem[] = [
     sourceType: "modelscope",
     node: "rg-member",
     state: "ready",
+    file: { state: "ready" },
+    eligible: true,
     relPath: "qwen2.5-1.5b-instruct-q4_k_m",
     rootDir: "/data/model",
     fullPath: "/data/model/qwen2.5-1.5b-instruct-q4_k_m",
@@ -169,6 +173,8 @@ let demoItems: ModelFileItem[] = [
     sourceType: "local",
     node: "ascend-910b4-01",
     state: "ready",
+    file: { state: "ready" },
+    eligible: true,
     relPath: "qwen32",
     rootDir: "/data/model",
     fullPath: "/data/model/qwen32",
@@ -184,6 +190,9 @@ let demoItems: ModelFileItem[] = [
 ];
 
 export const demoApi: ModelStoreApi = {
+  listModelTasks: async () => [],
+  taskAction: async () => { throw new Error("任务操作需要连接真实 Model Store API"); },
+  fileAction: async () => { throw new Error("文件核验与预热需要连接真实 Model Store API"); },
   getConfig: async () => ({ ...DEMO_CONFIG, downloaderEnabled: new URLSearchParams(window.location.search).get("downloader") !== "off" }),
   listNodes: async () => DEMO_NODES,
   listModelFiles: async () => {
@@ -216,6 +225,8 @@ export const demoApi: ModelStoreApi = {
           sourceType: local ? "local-registered" : req.source,
           node,
           state: local ? "ready" : "downloading",
+          file: { state: "unknown" },
+          eligible: false,
           relPath: name,
           rootDir,
           fullPath,

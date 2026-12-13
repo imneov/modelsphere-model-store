@@ -32,8 +32,7 @@ import (
 )
 
 // Server serves the Console model-files plugin backend HTTP API.
-// It reads NodeModel CRs and Nodes directly from Kubernetes and triggers
-// agent actions by upserting ModelSource CRs and patching Node labels.
+// It reads node inventory and records independent agent operations as ModelTasks.
 type Server struct {
 	cfg          *config.Config
 	kubeClient   kubernetes.Interface
@@ -42,6 +41,7 @@ type Server struct {
 	logger       *slog.Logger
 	mux          *http.ServeMux
 	catalogMu    sync.Mutex
+	taskMu       sync.Mutex
 	catalogCache map[string]recipeCatalogCache
 }
 
@@ -83,6 +83,9 @@ type recipeCandidate struct {
 }
 
 type ModelFileItem struct {
+	Task            *v1alpha1.ModelTask `json:"task,omitempty"`
+	File            v1alpha1.FileStatus `json:"file"`
+	Eligible        bool                `json:"eligible"`
 	MatchedRecipe   *RecipeRef          `json:"matchedRecipe,omitempty"`
 	ID              string              `json:"id"`
 	Key             string              `json:"key"`
@@ -105,6 +108,7 @@ type ModelFileItem struct {
 }
 
 type CreateModelFileRequest struct {
+	Prewarm      bool     `json:"prewarm"`
 	LocalPath    string   `json:"localPath"`
 	Name         string   `json:"name"`
 	Source       string   `json:"source"`       // "modelscope" | "huggingface" | "stage" | "s3" | "local"
@@ -159,10 +163,16 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	s.mux.HandleFunc("GET /api/v1/model-files", s.handleListModelFiles)
+	s.mux.HandleFunc("GET /api/v1/model-tasks", s.handleListModelTasks)
+	s.mux.HandleFunc("POST /api/v1/model-tasks/{name}/cancel", s.handleCancelModelTask)
+	s.mux.HandleFunc("POST /api/v1/model-tasks/{name}/retry", s.handleRetryModelTask)
 	s.mux.HandleFunc("POST /api/v1/model-files", s.handleCreateModelFile)
 	s.mux.HandleFunc("DELETE /api/v1/model-files", s.handleBatchDelete)
 	s.mux.HandleFunc("DELETE /api/v1/model-files/{node}/{key}", s.handleDeleteModelFile)
 	s.mux.HandleFunc("POST /api/v1/model-files/{node}/{key}/retry", s.handleRetryModelFile)
+	s.mux.HandleFunc("POST /api/v1/model-files/{node}/{key}/verify", s.handleModelOperation)
+	s.mux.HandleFunc("POST /api/v1/model-files/{node}/{key}/prewarm", s.handleModelOperation)
+	s.mux.HandleFunc("DELETE /api/v1/model-files/{node}/{key}/prewarm", s.handleModelOperation)
 	s.mux.HandleFunc("GET /api/v1/hub/search", s.handleHubSearch)
 	s.mux.HandleFunc("GET /api/v1/hub/readme", s.handleHubReadme)
 }
@@ -236,14 +246,19 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 				registered[rp.Key] = rp
 			}
 			for _, entry := range nm.Status.Models {
-				seenKeys[entry.Key] = struct{}{}
 				srcDisplay, srcType := formatSource(entry.Source, msByKey[entry.Key])
 				if rp, exists := registered[entry.Key]; exists {
+					if filepath.Clean(entry.FullPath) != filepath.Clean(rp.Path) {
+						continue
+					}
 					if _, _, inside := s.configuredLocalPath(rp.Path); !inside {
 						srcDisplay, srcType = "Local (手动添加)", "local-registered"
 					}
 				}
+				seenKeys[entry.Key] = struct{}{}
 				item := ModelFileItem{
+					File:            entry.File,
+					Eligible:        entry.Scheduling.Eligible && n.Labels[labelkey.FullKey(s.cfg.LabelPrefix, entry.Key)] == "ready",
 					ID:              n.Name + "/" + entry.Key,
 					Key:             entry.Key,
 					Name:            firstNonEmpty(entry.Name, entry.RelPath, entry.Key),
@@ -291,7 +306,7 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 				seenKeys[rp.Key] = struct{}{}
 				item := ModelFileItem{
 					ID: n.Name + "/" + rp.Key, Key: rp.Key, Name: rp.Name,
-					Source: "Local (手动添加)", SourceType: "local-registered", Node: n.Name, State: v1alpha1.StateReady,
+					Source: "Local (手动添加)", SourceType: "local-registered", Node: n.Name, State: v1alpha1.StatePending,
 					RelPath: rp.Name, RootDir: filepath.Dir(rp.Path), FullPath: rp.Path,
 					MatchedRecipe: matchRecipe(recipes, rp.Name, rp.Name, ""),
 				}
@@ -344,6 +359,11 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	items, err = s.projectTasks(ctx, items, nodeFilter)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
 	filtered := make([]ModelFileItem, 0, len(items))
 	for _, it := range items {
 		if stateFilter != "" && strings.ToLower(string(it.State)) != stateFilter {
@@ -425,19 +445,29 @@ func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
 				writeError(w, http.StatusBadGateway, fmt.Sprintf("get node %q: %v", nodeName, err))
 				return
 			}
+			if err := s.checkTaskPath(ctx, nodeName, key, "verify", localPath); err != nil {
+				writeError(w, taskHTTPStatus(err), err.Error())
+				return
+			}
 			if s.dynClient != nil {
 				if err := s.upsertLocalRegistration(ctx, node, key, name, localPath); err != nil {
-					writeError(w, http.StatusBadGateway, fmt.Sprintf("register local path on %q: %v", nodeName, err))
+					writeError(w, taskHTTPStatus(err), fmt.Sprintf("register local path on %q: %v", nodeName, err))
 					return
 				}
 			}
-			if err := s.patchNodeLabel(ctx, nodeName, labelkey.FullKey(s.cfg.LabelPrefix, key), string(v1alpha1.StateReady)); err != nil {
-				writeError(w, http.StatusBadGateway, fmt.Sprintf("label node %q: %v", nodeName, err))
+			if _, err := s.enqueueTask(ctx, nodeName, key, "verify", localPath, "", ""); err != nil {
+				writeError(w, taskHTTPStatus(err), err.Error())
 				return
+			}
+			if req.Prewarm {
+				if err := s.setPrewarm(ctx, nodeName, key); err != nil {
+					writeError(w, http.StatusBadGateway, err.Error())
+					return
+				}
 			}
 		}
 		writeJSON(w, http.StatusCreated, map[string]any{
-			"key": key, "label": labelkey.FullKey(s.cfg.LabelPrefix, key) + "=ready",
+			"key": key, "label": "",
 			"source": "local", "fullPath": localPath, "name": name, "nodes": targetNodes,
 		})
 		return
@@ -482,25 +512,40 @@ func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Upsert ModelSource CR so the node's model-store-agent knows where to fetch from.
+	for _, nodeName := range targetNodes {
+		if err := s.checkTaskPath(ctx, nodeName, key, "download", filepath.Join(targetDir, subdir)); err != nil {
+			writeError(w, taskHTTPStatus(err), err.Error())
+			return
+		}
+	}
 	if s.dynClient != nil {
 		if err := s.upsertModelSource(ctx, key, uri, req.Revision, targetDir, subdir, sizeBytes); err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("upsert ModelSource %q: %v", key, err))
+			writeError(w, taskHTTPStatus(err), fmt.Sprintf("upsert ModelSource %q: %v", key, err))
 			return
 		}
 	}
 
-	// Trigger download on each target node by patching model.modelsphere.dev/<key>=pending.
-	fullLabelKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+	// Each operation is recorded independently from node inventory.
+	sourceRef := toCRName(key)
+	if source := s.listModelSources(ctx)[key]; source != nil {
+		sourceRef = source.Name
+	}
 	for _, nodeName := range targetNodes {
-		if err := s.patchNodeLabel(ctx, nodeName, fullLabelKey, string(v1alpha1.StatePending)); err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("label node %q: %v", nodeName, err))
+		if _, err := s.enqueueTask(ctx, nodeName, key, "download", filepath.Join(targetDir, subdir), sourceRef, ""); err != nil {
+			writeError(w, taskHTTPStatus(err), err.Error())
 			return
+		}
+		if req.Prewarm {
+			if err := s.setPrewarm(ctx, nodeName, key); err != nil {
+				writeError(w, http.StatusBadGateway, err.Error())
+				return
+			}
 		}
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"key":          key,
-		"label":        fullLabelKey + "=" + string(v1alpha1.StatePending),
+		"label":        "",
 		"uri":          uri,
 		"targetDir":    targetDir,
 		"targetSubdir": subdir,
@@ -550,12 +595,12 @@ func (s *Server) handleRetryModelFile(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "node and key are required")
 		return
 	}
-	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
-	if err := s.patchNodeLabel(r.Context(), node, fullKey, string(v1alpha1.StatePending)); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+	task, err := s.retryLatestTask(r.Context(), node, key)
+	if err != nil {
+		writeError(w, taskHTTPStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "state": v1alpha1.StatePending})
+	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "state": v1alpha1.StatePending, "task": task})
 }
 
 func (s *Server) handleHubSearch(w http.ResponseWriter, r *http.Request) {
@@ -586,6 +631,7 @@ func (s *Server) handleHubReadme(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDisk bool) error {
+	var modelPath string
 	if s.dynClient != nil {
 		res := s.dynClient.Resource(v1alpha1.NodeModelGVR)
 		nm, err := res.Get(ctx, nodeName, metav1.GetOptions{})
@@ -597,11 +643,10 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 			if err != nil {
 				return err
 			}
-			// Aliases must never turn into deletion of a different directory: the
-			// downloader resolves deletion labels using the configured relative path.
 			for _, entry := range model.Status.Models {
 				if entry.Key == key && entry.FullPath != "" {
-					if rel, _, inside := s.configuredLocalPath(entry.FullPath); !inside || labelkey.Encode(rel) != key {
+					modelPath = entry.FullPath
+					if rel, _, inside := s.configuredLocalPath(entry.FullPath); !inside || rel == "." {
 						deleteDisk = false
 					}
 				}
@@ -612,11 +657,13 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 					kept = append(kept, rp)
 					continue
 				}
-				if rel, _, inside := s.configuredLocalPath(rp.Path); !inside || labelkey.Encode(rel) != key {
+				modelPath = rp.Path
+				if rel, _, inside := s.configuredLocalPath(rp.Path); !inside || rel == "." {
 					deleteDisk = false
 				}
 			}
-			if len(kept) != len(model.Spec.RegisteredPaths) {
+			// Managed deletion retains registration until the agent removes files.
+			if !deleteDisk && len(kept) != len(model.Spec.RegisteredPaths) {
 				model.Spec.RegisteredPaths = kept
 				converted, err := model.ToUnstructured()
 				if err != nil {
@@ -631,7 +678,59 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 	}
 	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
 	if deleteDisk {
-		return s.patchNodeLabel(ctx, nodeName, fullKey, string(v1alpha1.StateDeleting))
+		if modelPath == "" {
+			tasks, err := s.listTasks(ctx)
+			if err != nil {
+				return err
+			}
+			for i := len(tasks) - 1; i >= 0; i-- {
+				if tasks[i].Spec.NodeName == nodeName && tasks[i].Spec.ModelKey == key {
+					modelPath = tasks[i].Spec.Path
+					break
+				}
+			}
+		}
+		if modelPath == "" {
+			return fmt.Errorf("model path is not known for %s/%s", nodeName, key)
+		}
+		if rel, _, inside := s.configuredLocalPath(modelPath); !inside || rel == "." {
+			return fmt.Errorf("refusing disk deletion outside a managed model directory")
+		}
+		_, err := s.enqueueTask(ctx, nodeName, key, "delete", modelPath, "", "")
+		if err != nil {
+			return err
+		}
+		return s.updatePrewarm(ctx, nodeName, key, false)
+	}
+	if s.dynClient != nil {
+		tasks, err := s.listTasks(ctx)
+		if err != nil {
+			return err
+		}
+		latest := ""
+		for _, task := range tasks {
+			if task.Spec.NodeName == nodeName && task.Spec.ModelKey == key {
+				latest = task.Name
+			}
+		}
+		for _, task := range tasks {
+			if task.Spec.NodeName != nodeName || task.Spec.ModelKey != key {
+				continue
+			}
+			if !task.Status.Terminal() {
+				if _, err := s.cancelTask(ctx, task.Name); err != nil {
+					return err
+				}
+			}
+			if task.Name == latest && task.Status.State == "failed" {
+				if _, err := s.dynClient.Resource(v1alpha1.ModelTaskGVR).Patch(ctx, task.Name, types.MergePatchType, []byte(`{"metadata":{"annotations":{"model.modelsphere.dev/unregistered":"true"}}}`), metav1.PatchOptions{}); err != nil {
+					return err
+				}
+			}
+		}
+		if err := s.updatePrewarm(ctx, nodeName, key, false); err != nil {
+			return err
+		}
 	}
 	return s.removeNodeLabel(ctx, nodeName, fullKey)
 }
@@ -669,14 +768,28 @@ func (s *Server) upsertLocalRegistration(ctx context.Context, node *corev1.Node,
 	if err != nil {
 		return err
 	}
+	for _, entry := range model.Status.Models {
+		if entry.Key == key && entry.FullPath != "" && filepath.Clean(entry.FullPath) != localPath {
+			return taskConflict{fmt.Sprintf("key %q already refers to %q", key, entry.FullPath)}
+		}
+		if entry.Key != key && entry.FullPath != "" && filepath.Clean(entry.FullPath) == localPath {
+			return taskConflict{fmt.Sprintf("path %q already belongs to %q", localPath, entry.Key)}
+		}
+	}
 	now := metav1.Now()
 	registration := v1alpha1.RegisteredLocalPath{Key: key, Name: name, Path: localPath, AddedAt: &now}
 	found := false
 	for i, rp := range model.Spec.RegisteredPaths {
 		if rp.Key == key {
+			if filepath.Clean(rp.Path) != localPath {
+				return taskConflict{fmt.Sprintf("key %q is already registered at %q", key, rp.Path)}
+			}
 			model.Spec.RegisteredPaths[i] = registration
 			found = true
 			break
+		}
+		if filepath.Clean(rp.Path) == localPath {
+			return taskConflict{fmt.Sprintf("path %q is already registered as %q", localPath, rp.Key)}
 		}
 	}
 	if !found {
@@ -756,6 +869,18 @@ func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targ
 	if existingKey != key {
 		return fmt.Errorf("ModelSource %q has labelKey %q, expected %q", existing.GetName(), existingKey, key)
 	}
+	// A source is shared across nodes. Changing it would silently retarget
+	// existing tasks and inventory for the same key.
+	for _, field := range []string{"uri", "revision", "targetDir", "targetSubdir"} {
+		old, _, err := unstructured.NestedString(existing.Object, "spec", field)
+		if err != nil {
+			return err
+		}
+		wanted, _ := spec[field].(string)
+		if old != wanted {
+			return taskConflict{fmt.Sprintf("ModelSource key %q already uses a different %s", key, field)}
+		}
+	}
 	for _, field := range []string{"authSecretRef", "allowPatterns", "ignorePatterns"} {
 		value, found, err := unstructured.NestedFieldCopy(existing.Object, "spec", field)
 		if err != nil {
@@ -768,37 +893,6 @@ func (s *Server) upsertModelSource(ctx context.Context, key, uri, revision, targ
 	existing.Object["spec"] = spec
 	_, updErr := res.Update(ctx, existing, metav1.UpdateOptions{})
 	return updErr
-}
-
-func (s *Server) patchNodeLabel(ctx context.Context, nodeName, fullKey, value string) error {
-	node, err := s.kubeClient.CoreV1().Nodes().Get(ctx, nodeName, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	type patchOp struct {
-		Op    string `json:"op"`
-		Path  string `json:"path"`
-		Value any    `json:"value,omitempty"`
-	}
-	var ops []patchOp
-	if node.Labels == nil {
-		ops = append(ops, patchOp{Op: "add", Path: "/metadata/labels", Value: map[string]string{}})
-	}
-	op := "add"
-	if _, exists := node.Labels[fullKey]; exists {
-		op = "replace"
-	}
-	ops = append(ops, patchOp{
-		Op:    op,
-		Path:  "/metadata/labels/" + escapeJSONPointer(fullKey),
-		Value: value,
-	})
-	payload, err := json.Marshal(ops)
-	if err != nil {
-		return err
-	}
-	_, err = s.kubeClient.CoreV1().Nodes().Patch(ctx, nodeName, types.JSONPatchType, payload, metav1.PatchOptions{})
-	return err
 }
 
 func (s *Server) removeNodeLabel(ctx context.Context, nodeName, fullKey string) error {

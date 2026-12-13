@@ -13,6 +13,7 @@ import (
 	"github.com/modelsphere/model-store/internal/config"
 	"github.com/modelsphere/model-store/internal/resolver"
 	"github.com/modelsphere/model-store/internal/scanner"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type staticResolver struct {
@@ -307,5 +308,108 @@ func TestCancelWaitsForWriterAndBlocksReplacement(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(root, ".staging/model")); !os.IsNotExist(err) {
 		t.Fatalf("staging survived explicit cancel: %v", err)
+	}
+}
+
+func TestTaskDownloadRetainsResultAndVerifiesBeforePromotion(t *testing.T) {
+	mgr, root := testManager(t, fetcherFunc(func(_ context.Context, req FetchRequest) error {
+		if err := os.WriteFile(filepath.Join(req.StagingDir, "config.json"), []byte(`{}`), 0644); err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(req.StagingDir, "model.safetensors"), []byte("weights"), 0644)
+	}), "model")
+	var sawVerifying atomic.Bool
+	mgr.onChange = func() {
+		if mgr.Snapshot()["model"].Verifying {
+			sawVerifying.Store(true)
+		}
+	}
+	task := &v1alpha1.ModelTask{ObjectMeta: metav1.ObjectMeta{Name: "download-a"}, Spec: v1alpha1.ModelTaskSpec{ModelKey: "model", Path: filepath.Join(root, "model")}}
+	mgr.StartTaskDownload(context.Background(), task)
+	waitFor(t, func() bool { return mgr.Snapshot()["model"].State == v1alpha1.StateReady })
+	snap := mgr.Snapshot()["model"]
+	if snap.TaskName != task.Name || snap.FullPath != task.Spec.Path || snap.DownloadedBytes == 0 || snap.Verifying || !sawVerifying.Load() {
+		t.Fatalf("unexpected task result: %+v, verifying observed=%v", snap, sawVerifying.Load())
+	}
+	mgr.ForgetTask("model", "other-task")
+	if len(mgr.Snapshot()) != 1 {
+		t.Fatal("wrong task name cleared retained result")
+	}
+	mgr.StartTaskDownload(context.Background(), task)
+	if mgr.Snapshot()["model"].State != v1alpha1.StateReady {
+		t.Fatal("duplicate task replaced unacknowledged result")
+	}
+	mgr.ForgetTask("model", task.Name)
+	if len(mgr.Snapshot()) != 0 {
+		t.Fatal("terminal task was not forgotten")
+	}
+	// An already complete model also produces a durable success snapshot.
+	mgr.StartTaskDownload(context.Background(), task)
+	waitFor(t, func() bool { return mgr.Snapshot()["model"].State == v1alpha1.StateReady })
+}
+
+func TestTaskDownloadRejectsDifferentTargetAndUnsupportedSourceRef(t *testing.T) {
+	for _, scenario := range []string{"different-path", "source-ref"} {
+		t.Run(scenario, func(t *testing.T) {
+			mgr, root := testManager(t, fetcherFunc(func(context.Context, FetchRequest) error {
+				t.Error("fetch must not run for invalid task target/source")
+				return nil
+			}), "model")
+			task := &v1alpha1.ModelTask{ObjectMeta: metav1.ObjectMeta{Name: "download-a"}, Spec: v1alpha1.ModelTaskSpec{ModelKey: "model", Path: filepath.Join(root, "model")}}
+			if scenario == "different-path" {
+				task.Spec.Path = filepath.Join(root, "different")
+			} else {
+				task.Spec.SourceRef = "explicit-source"
+			}
+			mgr.StartTaskDownload(context.Background(), task)
+			waitFor(t, func() bool { return mgr.Snapshot()["model"].State == v1alpha1.StateFailed })
+			mgr.ClearFailed("model")
+			if mgr.Snapshot()["model"].TaskName != task.Name {
+				t.Fatal("legacy failure clearing removed task result")
+			}
+			mgr.ForgetTask("model", task.Name)
+			if len(mgr.Snapshot()) != 0 {
+				t.Fatal("failed result was not forgotten")
+			}
+		})
+	}
+}
+
+func TestDeleteTaskPathOnlyRemovesSpecifiedManagedRoot(t *testing.T) {
+	mgr, root := testManager(t, nil, "model")
+	other := t.TempDir()
+	mgr.cfg.ModelDirs = append(mgr.cfg.ModelDirs, other)
+	for _, dir := range []string{root, other} {
+		for _, rel := range []string{"model", ".staging/model", "other-model"} {
+			if err := os.MkdirAll(filepath.Join(dir, rel), 0755); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if err := mgr.DeleteTaskPath("model", filepath.Join(root, "model")); err != nil {
+		t.Fatal(err)
+	}
+	for _, rel := range []string{"model", ".staging/model"} {
+		if _, err := os.Stat(filepath.Join(root, rel)); !os.IsNotExist(err) {
+			t.Fatalf("task target remains: %s (%v)", rel, err)
+		}
+		if _, err := os.Stat(filepath.Join(other, rel)); err != nil {
+			t.Fatalf("other root was changed: %v", err)
+		}
+	}
+	for _, path := range []string{root, t.TempDir(), filepath.Join(root, ".staging"), filepath.Join(root, "other-model")} {
+		if err := mgr.DeleteTaskPath("model", path); err == nil {
+			t.Errorf("accepted unmanaged/mismatched path %s", path)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(root, "other-model")); err != nil {
+		t.Fatal("invalid task removed another model")
+	}
+	outside := t.TempDir()
+	if err := os.Symlink(outside, filepath.Join(root, "alias")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mgr.DeleteTaskPath("model", filepath.Join(root, "alias/model")); err == nil {
+		t.Fatal("accepted symlink task target")
 	}
 }

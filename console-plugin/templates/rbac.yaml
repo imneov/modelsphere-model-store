@@ -22,6 +22,9 @@ rules:
     resources: ["nodemodels"]
     verbs: ["get", "list", "create", "update", "patch"]
   - apiGroups: ["model.modelsphere.dev"]
+    resources: ["modeltasks"]
+    verbs: ["get", "list", "create", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
     resources: ["modelsources"]
     verbs: ["get", "list", "create", "update", "patch", "delete"]
 ---

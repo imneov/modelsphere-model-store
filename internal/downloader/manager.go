@@ -17,10 +17,13 @@ import (
 	"github.com/modelsphere/model-store/internal/config"
 	"github.com/modelsphere/model-store/internal/resolver"
 	"github.com/modelsphere/model-store/internal/scanner"
+	"github.com/modelsphere/model-store/pkg/labelkey"
 )
 
 // JobSnapshot is an immutable view of a download or delete task tracked by Manager.
 type JobSnapshot struct {
+	TaskName        string
+	Verifying       bool
 	Key             string
 	RelPath         string
 	RootDir         string
@@ -36,8 +39,10 @@ type JobSnapshot struct {
 }
 
 type activeJob struct {
-	snap   JobSnapshot
-	cancel context.CancelFunc
+	snap      JobSnapshot
+	cancel    context.CancelFunc
+	taskPath  string
+	sourceRef string
 }
 
 // Manager coordinates bounded concurrent downloads into <targetModelDir>/.staging/<relPath>,
@@ -97,12 +102,25 @@ func (m *Manager) Snapshot() map[string]JobSnapshot {
 // If a previous attempt failed, calling StartDownload again (e.g. when label is reset to
 // "pending") retries the download.
 func (m *Manager) StartDownload(parentCtx context.Context, key string) {
+	m.startDownload(parentCtx, key, nil)
+}
+
+// StartTaskDownload schedules a download whose durable result belongs to task.
+func (m *Manager) StartTaskDownload(parentCtx context.Context, task *v1alpha1.ModelTask) {
+	m.startDownload(parentCtx, task.Spec.ModelKey, task)
+}
+
+func (m *Manager) startDownload(parentCtx context.Context, key string, task *v1alpha1.ModelTask) {
 	if !m.cfg.DownloaderEnabled() {
 		return
 	}
 
 	m.mu.Lock()
 	if existing, ok := m.jobs[key]; ok {
+		if existing.snap.TaskName != "" {
+			m.mu.Unlock()
+			return
+		}
 		if existing.snap.State == v1alpha1.StatePending || existing.snap.State == v1alpha1.StateDownloading || existing.snap.State == v1alpha1.StateDeleting {
 			m.mu.Unlock()
 			return
@@ -121,6 +139,11 @@ func (m *Manager) StartDownload(parentCtx context.Context, key string) {
 			UpdatedAt: time.Now(),
 		},
 		cancel: cancel,
+	}
+	if task != nil {
+		job.snap.TaskName = task.Name
+		job.taskPath = task.Spec.Path
+		job.sourceRef = task.Spec.SourceRef
 	}
 	m.jobs[key] = job
 	m.mu.Unlock()
@@ -158,7 +181,19 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 		m.failJob(key, job, "no model source resolver configured")
 		return
 	}
-	src, err := m.resolver.Resolve(ctx, key)
+	var src *resolver.ResolvedSource
+	var err error
+	if job.sourceRef != "" {
+		if explicit, ok := m.resolver.(interface {
+			ResolveSourceRef(context.Context, string, string) (*resolver.ResolvedSource, error)
+		}); ok {
+			src, err = explicit.ResolveSourceRef(ctx, key, job.sourceRef)
+		} else {
+			err = fmt.Errorf("resolver does not support explicit ModelSource references")
+		}
+	} else {
+		src, err = m.resolver.Resolve(ctx, key)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			m.finishContext(ctx, key, job)
@@ -180,6 +215,10 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	stagingRoot := filepath.Join(src.TargetDir, m.cfg.Downloader.StagingDirName)
 	stagingDir := filepath.Join(stagingRoot, filepath.FromSlash(src.TargetSubdir))
 	finalDir := filepath.Join(src.TargetDir, filepath.FromSlash(src.TargetSubdir))
+	if job.snap.TaskName != "" && (!filepath.IsAbs(job.taskPath) || filepath.Clean(job.taskPath) != finalDir) {
+		m.failJob(key, job, "task path does not match resolved managed target")
+		return
+	}
 
 	if err := ensureStrictlyInside(src.TargetDir, stagingDir); err != nil {
 		m.failJob(key, job, fmt.Sprintf("unsafe staging path: %v", err))
@@ -217,13 +256,22 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 		return
 	}
 	defer releaseModelLock(lockFile)
+	m.updateJob(key, job, func(s *JobSnapshot) {
+		s.RelPath = src.TargetSubdir
+		s.RootDir = src.TargetDir
+		s.FullPath = finalDir
+		s.StagingDir = stagingDir
+		s.SourceURI = src.URI
+		s.Revision = src.Revision
+		s.ExpectedBytes = src.SizeBytes
+	})
 
 	// If the final directory is ALREADY complete on disk, promote immediately without re-downloading.
 	checkCfg := m.cfg.Completeness
 	checkCfg.RequireStableWindow = config.Duration{Duration: 0}
 	if existing := scanner.CheckCompleteness(finalDir, checkCfg, time.Now()); existing.State == v1alpha1.StateReady {
 		m.logger.Info("model already complete on disk, skipping download", "key", key, "path", finalDir)
-		m.removeIfCurrent(key, job)
+		m.completeJob(key, job, existing.SizeBytes)
 		m.onChange()
 		return
 	}
@@ -234,13 +282,6 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	}
 
 	m.updateJob(key, job, func(s *JobSnapshot) {
-		s.RelPath = src.TargetSubdir
-		s.RootDir = src.TargetDir
-		s.FullPath = finalDir
-		s.StagingDir = stagingDir
-		s.SourceURI = src.URI
-		s.Revision = src.Revision
-		s.ExpectedBytes = src.SizeBytes
 		s.State = v1alpha1.StateDownloading
 		s.Message = fmt.Sprintf("downloading from %s", src.URI)
 		s.UpdatedAt = time.Now()
@@ -279,6 +320,12 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 		return
 	}
 	// 6. Verify downloaded weights with Phase 1 CompletenessChecker before atomic promote.
+	m.updateJob(key, job, func(s *JobSnapshot) {
+		s.Verifying = true
+		s.UpdatedAt = time.Now()
+		s.Message = "verifying downloaded weights"
+	})
+	m.onChange()
 	comp := scanner.CheckCompleteness(stagingDir, checkCfg, time.Now())
 	if comp.State != v1alpha1.StateReady {
 		m.failJob(key, job, fmt.Sprintf("downloaded weights failed completeness check: %s", comp.Message))
@@ -303,7 +350,7 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 	}
 
 	m.logger.Info("model download completed and promoted", "key", key, "path", finalDir, "sizeBytes", comp.SizeBytes)
-	m.removeIfCurrent(key, job)
+	m.completeJob(key, job, comp.SizeBytes)
 	m.onChange()
 }
 
@@ -338,10 +385,97 @@ func (m *Manager) Cancel(key string) {
 // ClearFailed removes a failed job record when the user clears the failed label.
 func (m *Manager) ClearFailed(key string) {
 	m.mu.Lock()
-	if job, ok := m.jobs[key]; ok && job.snap.State == v1alpha1.StateFailed {
+	if job, ok := m.jobs[key]; ok && job.snap.State == v1alpha1.StateFailed && job.snap.TaskName == "" {
 		delete(m.jobs, key)
 	}
 	m.mu.Unlock()
+}
+
+// ForgetTask releases a terminal snapshot once its result has been persisted.
+func (m *Manager) ForgetTask(key, taskName string) {
+	m.mu.Lock()
+	if job := m.jobs[key]; job != nil && taskName != "" && job.snap.TaskName == taskName &&
+		(job.snap.State == v1alpha1.StateReady || job.snap.State == v1alpha1.StateFailed) {
+		delete(m.jobs, key)
+	}
+	m.mu.Unlock()
+}
+
+func (m *Manager) completeJob(key string, job *activeJob, sizeBytes int64) {
+	if job.snap.TaskName == "" {
+		m.removeIfCurrent(key, job)
+		return
+	}
+	m.updateJob(key, job, func(s *JobSnapshot) {
+		s.State = v1alpha1.StateReady
+		s.Verifying = false
+		s.DownloadedBytes = sizeBytes
+		s.Message = "download complete"
+		s.UpdatedAt = time.Now()
+	})
+}
+
+// DeleteTaskPath removes exactly one managed model path and its staging path.
+func (m *Manager) DeleteTaskPath(key, path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("model task path must be absolute")
+	}
+	path = filepath.Clean(path)
+	root, rel := "", ""
+	for _, candidate := range m.cfg.ModelDirs {
+		if ensureStrictlyInside(candidate, path) != nil {
+			continue
+		}
+		candidateRel, err := filepath.Rel(candidate, path)
+		if err != nil {
+			return err
+		}
+		if len(candidate) > len(root) {
+			root, rel = candidate, candidateRel
+		}
+	}
+	if root == "" {
+		return fmt.Errorf("refusing to delete outside configured modelDirs: %q", path)
+	}
+	segments := strings.Split(filepath.ToSlash(rel), "/")
+	if len(segments) > m.cfg.MaxDepth || labelkey.Encode(filepath.ToSlash(rel)) != key {
+		return fmt.Errorf("model task path %q does not match managed model key %q", path, key)
+	}
+	for _, segment := range segments {
+		if strings.HasPrefix(segment, ".") || segment == "lost+found" {
+			return fmt.Errorf("model task path contains ignored segment %q", segment)
+		}
+	}
+	stagingRoot := filepath.Join(root, m.cfg.Downloader.StagingDirName)
+	stagingDir := filepath.Join(stagingRoot, rel)
+	lockPath := filepath.Join(stagingRoot, ".locks", key+".lock")
+	for _, target := range []string{path, stagingDir, lockPath} {
+		if err := ensureStrictlyInside(root, target); err != nil {
+			return fmt.Errorf("unsafe task delete path: %w", err)
+		}
+	}
+	if err := ensureStrictlyInside(stagingRoot, stagingDir); err != nil {
+		return err
+	}
+	m.Cancel(key)
+	lock := m.modelLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+	fileLock, err := acquireModelLock(stagingRoot, key, true)
+	if err != nil {
+		return err
+	}
+	defer releaseModelLock(fileLock)
+	for _, target := range []string{path, stagingDir} {
+		if err := ensureStrictlyInside(root, target); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(target); err != nil {
+			return fmt.Errorf("remove model dir %s: %w", target, err)
+		}
+	}
+	m.onChange()
+	return nil
 }
 
 // DeleteModel explicitly deletes a model's weights and staging files on disk
@@ -458,7 +592,7 @@ func (m *Manager) pollStagingProgress(stop <-chan struct{}, key string, job *act
 			bytes := dirSize(stagingDir)
 			changed := false
 			m.updateJob(key, job, func(s *JobSnapshot) {
-				if s.DownloadedBytes != bytes {
+				if s.State == v1alpha1.StateDownloading && s.DownloadedBytes != bytes {
 					s.DownloadedBytes = bytes
 					s.UpdatedAt = time.Now()
 					changed = true
@@ -475,6 +609,7 @@ func (m *Manager) failJob(key string, job *activeJob, msg string) {
 	m.logger.Warn("model download failed", "key", key, "reason", msg)
 	m.updateJob(key, job, func(s *JobSnapshot) {
 		s.State = v1alpha1.StateFailed
+		s.Verifying = false
 		s.Message = msg
 		s.UpdatedAt = time.Now()
 	})

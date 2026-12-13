@@ -90,6 +90,7 @@ func TestReconcilerCancelOnLabelRemovalAndRestartRecovery(t *testing.T) {
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		scheme,
 		map[schema.GroupVersionResource]string{
+			v1alpha1.ModelTaskGVR:   "ModelTaskList",
 			v1alpha1.NodeModelGVR:   "NodeModelList",
 			v1alpha1.ModelSourceGVR: "ModelSourceList",
 		},

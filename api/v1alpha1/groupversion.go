@@ -32,4 +32,6 @@ var (
 		Version: Version,
 		Kind:    "ModelSource",
 	}
+	ModelTaskGVR = schema.GroupVersionResource{Group: GroupName, Version: Version, Resource: "modeltasks"}
+	ModelTaskGVK = schema.GroupVersionKind{Group: GroupName, Version: Version, Kind: "ModelTask"}
 )

@@ -84,8 +84,8 @@ func TestAPIServerCRUDAndNodeLabeling(t *testing.T) {
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		scheme,
 		map[schema.GroupVersionResource]string{
-			v1alpha1.NodeModelGVR:   "NodeModelList",
-			v1alpha1.ModelSourceGVR: "ModelSourceList",
+			v1alpha1.NodeModelGVR: "NodeModelList",
+			v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList",
 		},
 		nm,
 	)
@@ -134,7 +134,7 @@ func TestAPIServerCRUDAndNodeLabeling(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if updatedNode.Labels["model.modelsphere.dev/xing4.1-preview"] != "pending" {
+	if updatedNode.Labels["model.modelsphere.dev/xing4.1-preview"] != "" {
 		t.Fatalf("expected node label pending, got %v", updatedNode.Labels)
 	}
 
@@ -145,7 +145,7 @@ func TestAPIServerCRUDAndNodeLabeling(t *testing.T) {
 		t.Fatalf("DELETE /model-files = %d: %s", rec.Code, rec.Body.String())
 	}
 	updatedNode, _ = kubeClient.CoreV1().Nodes().Get(t.Context(), "rg-member", metav1.GetOptions{})
-	if updatedNode.Labels["model.modelsphere.dev/xing4.1-preview"] != "deleting" {
+	if updatedNode.Labels["model.modelsphere.dev/xing4.1-preview"] != "" {
 		t.Fatalf("expected node label deleting, got %v", updatedNode.Labels)
 	}
 }
@@ -159,7 +159,7 @@ func TestBatchDeleteRoute(t *testing.T) {
 	}{
 		{"old POST cannot delete", http.MethodPost, "/api/v1/model-files/batch-delete", true, http.StatusNotFound, "ready"},
 		{"DELETE removes label", http.MethodDelete, "/api/v1/model-files", false, http.StatusOK, ""},
-		{"DELETE requests disk removal", http.MethodDelete, "/api/v1/model-files", true, http.StatusOK, "deleting"},
+		{"DELETE requests disk removal", http.MethodDelete, "/api/v1/model-files", true, http.StatusBadGateway, "ready"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const fullKey = "model.modelsphere.dev/model-a"
@@ -188,7 +188,7 @@ func TestBatchDeleteRoute(t *testing.T) {
 			}
 			if tc.method == http.MethodPost {
 				for _, action := range kube.Actions() {
-					if action.GetVerb() != "get" {
+					if action.GetVerb() != "get" && action.GetVerb() != "list" {
 						t.Fatalf("old POST mutated Kubernetes: %v", action)
 					}
 				}
@@ -258,7 +258,7 @@ func TestUpsertModelSourcePreservesSettingsAndRejectsDifferentKey(t *testing.T) 
 				"allowPatterns":  []any{"*.safetensors", "config.json"},
 				"ignorePatterns": []any{"*.bin"},
 			}
-			spec := map[string]any{"labelKey": existingKey, "uri": "hf://old/model", "revision": "old", "sizeBytes": int64(10)}
+			spec := map[string]any{"labelKey": existingKey, "uri": "hf://new/model", "revision": "new", "sizeBytes": int64(10), "targetDir": config.Default().ModelDirs[0], "targetSubdir": "model-a"}
 			for field, value := range settings {
 				spec[field] = value
 			}
@@ -266,7 +266,7 @@ func TestUpsertModelSourcePreservesSettingsAndRejectsDifferentKey(t *testing.T) 
 				"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": v1alpha1.ModelSourceGVK.Kind,
 				"metadata": map[string]any{"name": "model-a"}, "spec": spec,
 			}}
-			dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), existing)
+			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.ModelSourceGVR: "ModelSourceList", v1alpha1.ModelTaskGVR: "ModelTaskList"}, existing)
 			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
 			srv := New(config.Default(), kube, dyn, nil, nil)
 			body, err := json.Marshal(CreateModelFileRequest{Source: "huggingface", Repo: "new/model", Node: "node-a", TargetSubdir: "model-a", Revision: "new", SizeBytes: 20})
@@ -290,7 +290,7 @@ func TestUpsertModelSourcePreservesSettingsAndRejectsDifferentKey(t *testing.T) 
 					t.Fatalf("mismatched source triggered node actions: %v", kube.Actions())
 				}
 				for _, action := range dyn.Actions() {
-					if action.GetVerb() != "get" {
+					if action.GetVerb() != "get" && action.GetVerb() != "list" {
 						t.Fatalf("mismatched source mutated: %v", action)
 					}
 				}
@@ -328,7 +328,7 @@ func TestUpsertModelSourceLegacyNames(t *testing.T) {
 					"allowPatterns":  []any{"*.safetensors"},
 					"ignorePatterns": []any{"*.bin"},
 				}
-				spec := map[string]any{"labelKey": legacyKey, "uri": "hf://old/model"}
+				spec := map[string]any{"labelKey": legacyKey, "uri": "hf://new/model", "revision": "new", "targetDir": "/data/model", "targetSubdir": key}
 				for field, value := range settings {
 					spec[field] = value
 				}
@@ -336,7 +336,7 @@ func TestUpsertModelSourceLegacyNames(t *testing.T) {
 					"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": v1alpha1.ModelSourceGVK.Kind,
 					"metadata": map[string]any{"name": tc.legacyName}, "spec": spec,
 				}}
-				dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.ModelSourceGVR: "ModelSourceList"}, legacy)
+				dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, legacy)
 				srv := New(config.Default(), nil, dyn, nil, nil)
 				if err := srv.upsertModelSource(t.Context(), key, "hf://new/model", "new", "/data/model", key, 20); err != nil {
 					t.Fatal(err)
@@ -420,7 +420,7 @@ func TestModelFileRecipeMatching(t *testing.T) {
 	node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{cfg.LabelPrefix + "/recipe-a": "pending", cfg.LabelPrefix + "/label-source": "pending"}}}
 	nm := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "model.modelsphere.dev/v1alpha1", "kind": "NodeModel", "metadata": map[string]any{"name": "node-a"}, "status": map[string]any{"nodeName": "node-a", "models": models}}}
 	ms := &unstructured.Unstructured{Object: map[string]any{"apiVersion": "model.modelsphere.dev/v1alpha1", "kind": "ModelSource", "metadata": map[string]any{"name": "label-source"}, "spec": map[string]any{"uri": "hf://Org/Model-A"}}}
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm, ms)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm, ms)
 	srv := New(cfg, kubefake.NewSimpleClientset(node), dyn, nil, nil)
 	for range 2 {
 		rec := httptest.NewRecorder()
@@ -542,14 +542,14 @@ func TestLocalRegistrationLifecycle(t *testing.T) {
 	cfg.ModelDirs = []string{"/models"}
 	cfg.Catalogs = nil
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList",
+		v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList",
 	})
 	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", UID: "node-uid"}})
 	srv := New(cfg, kube, dyn, nil, nil)
 	// Preloaded catalog proves the immediately visible registration matches its display name.
 	cfg.Catalogs = []config.CatalogRef{{Name: "test", URL: "cached"}}
 	srv.catalogCache = map[string]recipeCatalogCache{"cached": {checkedAt: time.Now(), models: []recipeCatalogModel{{Name: "recipe-a", DisplayName: "Recipe A"}}}}
-	for _, localPath := range []string{"/mnt/external/old", "/models-other/recipe-a"} {
+	for _, localPath := range []string{"/models-other/recipe-a"} {
 		body, _ := json.Marshal(CreateModelFileRequest{Source: "LoCaL", LocalPath: " " + localPath + "/ ", Name: "recipe-a", Node: "node-a", TargetDir: "/ignored"})
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
@@ -560,7 +560,7 @@ func TestLocalRegistrationLifecycle(t *testing.T) {
 		if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
 			t.Fatal(err)
 		}
-		if created["fullPath"] != localPath || created["name"] != "recipe-a" || created["source"] != "local" || created["label"] != cfg.LabelPrefix+"/recipe-a=ready" {
+		if created["fullPath"] != localPath || created["name"] != "recipe-a" || created["source"] != "local" || created["label"] != "" {
 			t.Fatalf("unexpected response: %v", created)
 		}
 		nm, err := dyn.Resource(v1alpha1.NodeModelGVR).Get(t.Context(), "node-a", metav1.GetOptions{})
@@ -586,7 +586,7 @@ func TestLocalRegistrationLifecycle(t *testing.T) {
 			t.Fatalf("immediate items: %s", rec.Body.String())
 		}
 		item := list.Items[0]
-		if item.SourceType != "local-registered" || item.Source != "Local (手动添加)" || item.FullPath != localPath || item.RelPath != "recipe-a" || item.RootDir != filepath.Dir(localPath) || item.State != v1alpha1.StateReady || item.CreatedAt == "" || item.UpdatedAt == "" || item.MatchedRecipe == nil || item.MatchedRecipe.Model != "recipe-a" {
+		if item.SourceType != "local-registered" || item.Source != "Local (手动添加)" || item.FullPath != localPath || item.RelPath != "recipe-a" || item.RootDir != filepath.Dir(localPath) || item.State != v1alpha1.StatePending || item.Eligible || item.CreatedAt == "" || item.UpdatedAt == "" || item.MatchedRecipe == nil || item.MatchedRecipe.Model != "recipe-a" {
 			t.Fatalf("unexpected immediate item: %+v", item)
 		}
 	}
@@ -630,7 +630,7 @@ func TestLocalRegistrationValidationAndDefaults(t *testing.T) {
 			cfg := config.Default()
 			cfg.ModelDirs = []string{"/models"}
 			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
-			srv := New(cfg, kube, nil, nil, nil)
+			srv := New(cfg, kube, dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelTaskGVR: "ModelTaskList"}), nil, nil)
 			body, _ := json.Marshal(CreateModelFileRequest{Source: "local", LocalPath: tc.path, Repo: tc.fallback, Name: tc.name, Node: "node-a"})
 			rec := httptest.NewRecorder()
 			srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(body)))
@@ -663,7 +663,7 @@ func TestLocalRegistrationPreservesStatusAndOtherRegistrations(t *testing.T) {
 		"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": "NodeModel", "metadata": map[string]any{"name": "node-a"},
 		"spec": map[string]any{"registeredPaths": []any{
 			map[string]any{"key": "other", "name": "other", "path": "/models/other"},
-			map[string]any{"key": "model", "name": "model", "path": "/mnt/old"},
+			map[string]any{"key": "model", "name": "model", "path": "/mnt/new"},
 		}},
 		"status": map[string]any{"nodeName": "node-a", "readyCount": int64(2), "models": []any{
 			map[string]any{"key": "model", "name": "model", "fullPath": "/mnt/new", "state": "ready", "source": "local"},
@@ -671,7 +671,7 @@ func TestLocalRegistrationPreservesStatusAndOtherRegistrations(t *testing.T) {
 		}},
 	}}
 	status, _, _ := unstructured.NestedMap(nm.Object, "status")
-	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList"}, nm)
 	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
 	srv := New(cfg, kube, dyn, nil, nil)
 	rec := httptest.NewRecorder()
@@ -728,14 +728,14 @@ func TestLocalRegistrationDeleteProtectsAliases(t *testing.T) {
 	}{
 		{name: "alias without status", key: "alias"},
 		{name: "alias with lingering status", key: "alias", lingeringStatus: true},
-		{name: "matching key can delete", key: "actual", wantState: "deleting"},
-		{name: "matching status key can delete", key: "actual", wantState: "deleting", lingeringStatus: true},
+		{name: "matching key can delete", key: "actual", wantState: ""},
+		{name: "matching status key can delete", key: "actual", wantState: "", lingeringStatus: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := config.Default()
 			cfg.ModelDirs = []string{"/models"}
 			dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-				v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelSourceGVR: "ModelSourceList",
+				v1alpha1.NodeModelGVR: "NodeModelList", v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList",
 			})
 			kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
 			srv := New(cfg, kube, dyn, nil, nil)
@@ -785,8 +785,8 @@ func TestLocalRegistrationDeleteProtectsAliases(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(model.Spec.RegisteredPaths) != 0 {
-				t.Fatalf("registration remains: %+v", model.Spec.RegisteredPaths)
+			if len(model.Spec.RegisteredPaths) != 1 {
+				t.Fatalf("managed registration not retained: %+v", model.Spec.RegisteredPaths)
 			}
 		})
 	}
@@ -857,8 +857,8 @@ func TestFetchRepoSizeAndDownloadingProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		v1alpha1.NodeModelGVR:   "NodeModelList",
-		v1alpha1.ModelSourceGVR: "ModelSourceList",
+		v1alpha1.NodeModelGVR: "NodeModelList",
+		v1alpha1.ModelTaskGVR: "ModelTaskList", v1alpha1.ModelSourceGVR: "ModelSourceList",
 	}, nmU)
 	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "gpu-1"}})
 	srv := New(cfg, kube, dyn, hub, nil)

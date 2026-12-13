@@ -12,6 +12,7 @@ import (
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/modelsphere/model-store/api/v1alpha1"
 	"github.com/modelsphere/model-store/internal/config"
 	"github.com/modelsphere/model-store/internal/downloader"
 	"github.com/modelsphere/model-store/internal/reconciler"
@@ -21,13 +22,13 @@ import (
 
 // Options configures the top-level Agent runtime.
 type Options struct {
-	NodeName       string
-	Namespace      string
-	HealthAddr     string
-	Config         *config.Config
-	KubeClient     kubernetes.Interface
-	DynamicClient  dynamic.Interface
-	Logger         *slog.Logger
+	NodeName      string
+	Namespace     string
+	HealthAddr    string
+	Config        *config.Config
+	KubeClient    kubernetes.Interface
+	DynamicClient dynamic.Interface
+	Logger        *slog.Logger
 }
 
 // Agent runs on each GPU node as a DaemonSet pod, coordinating disk scanning,
@@ -124,7 +125,11 @@ func (a *Agent) Run(ctx context.Context) error {
 	}()
 
 	// Start own Node label watcher (Phase 2: pending / deleting / cancel).
-	if a.opts.Config.DownloaderEnabled() {
+	if a.opts.DynamicClient != nil {
+		go a.reconciler.WatchResources(ctx, v1alpha1.ModelTaskGVR, a.TriggerReconcile)
+		go a.reconciler.WatchResources(ctx, v1alpha1.NodeModelGVR, a.TriggerReconcile)
+	}
+	if a.opts.Config.DownloaderEnabled() || a.opts.DynamicClient != nil {
 		go a.reconciler.WatchOwnNode(ctx, a.TriggerReconcile)
 	}
 

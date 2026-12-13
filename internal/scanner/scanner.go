@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -60,23 +61,60 @@ func New(cfg *config.Config, logger *slog.Logger) *Scanner {
 // ScanExternalPath inspects an explicitly registered host directory, preserving
 // host paths in the observation even when accessed through a host-root mount.
 func (s *Scanner) ScanExternalPath(hostPath, key, name string) (DiskModel, bool) {
+	return s.inspectRegistration(hostPath, key, name)
+}
+
+// InspectRegistration reports file state without treating an invisible host path
+// as missing. Direct mounts take precedence over an optional host-root mount.
+func (s *Scanner) InspectRegistration(hostPath, key, name string) DiskModel {
+	model, _ := s.inspectRegistration(hostPath, key, name)
+	return model
+}
+
+func (s *Scanner) inspectRegistration(hostPath, key, name string) (DiskModel, bool) {
+	model := DiskModel{Key: key, Name: name, RelPath: name,
+		RootDir: filepath.Dir(hostPath), FullPath: hostPath, State: "unknown"}
+	visible := s.depthUnderRoots(hostPath) >= 0
 	inspectPath := hostPath
 	info, err := os.Stat(inspectPath)
-	if err != nil && s.cfg.HostRootPath != "" {
+	if os.IsNotExist(err) && s.cfg.HostRootPath != "" {
+		rootInfo, rootErr := os.Stat(s.cfg.HostRootPath)
+		if rootErr != nil {
+			model.Message = "host-root mount unavailable: " + rootErr.Error()
+			return model, false
+		}
+		if !rootInfo.IsDir() {
+			model.Message = "host-root mount is not a directory"
+			return model, false
+		}
+		visible = true
 		inspectPath = filepath.Join(s.cfg.HostRootPath, hostPath)
 		info, err = os.Stat(inspectPath)
 	}
-	if err != nil || !info.IsDir() {
-		return DiskModel{}, false
+	if err != nil {
+		if os.IsNotExist(err) && visible {
+			model.State = "absent"
+			model.Message = "registered path does not exist"
+		} else {
+			model.Message = "registered path is not accessible: " + err.Error()
+		}
+		return model, false
+	}
+	if !info.IsDir() {
+		model.State = v1alpha1.StateIncomplete
+		model.Message = "registered path is not a directory"
+		return model, false
 	}
 	check := CheckCompleteness(inspectPath, s.cfg.Completeness, s.nowFn())
-	return DiskModel{
-		Key: key, Name: name, RelPath: name,
-		RootDir: filepath.Dir(hostPath), FullPath: hostPath,
-		State: check.State, Format: check.Format,
-		SizeBytes: check.SizeBytes, FileCount: check.FileCount,
-		LastModified: check.LastModified, Message: check.Message,
-	}, true
+	model.State, model.Format = check.State, check.Format
+	model.SizeBytes, model.FileCount = check.SizeBytes, check.FileCount
+	model.LastModified, model.Message = check.LastModified, check.Message
+	var pathErr *os.PathError
+	if errors.As(check.Err, &pathErr) && !os.IsNotExist(pathErr) {
+		model.State = "unknown"
+		return model, false
+	}
+	return model, true
 }
 
 // Scan inspects all configured modelDirs and returns a fresh Snapshot.

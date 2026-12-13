@@ -16,6 +16,8 @@ import (
 
 // CompletenessResult captures the outcome of inspecting a model directory.
 type CompletenessResult struct {
+	// Err retains filesystem failures so callers can distinguish inaccessible files.
+	Err          error
 	State        v1alpha1.ModelState
 	Format       string
 	SizeBytes    int64
@@ -37,7 +39,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 
 	resolvedDir, err := filepath.EvalSymlinks(dir)
 	if err != nil {
-		return CompletenessResult{State: v1alpha1.StateIncomplete, Message: fmt.Sprintf("resolve directory failed: %v", err)}
+		return CompletenessResult{State: v1alpha1.StateIncomplete, Message: fmt.Sprintf("resolve directory failed: %v", err), Err: err}
 	}
 	dir = resolvedDir
 
@@ -61,6 +63,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 	topEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return CompletenessResult{
+			Err:     err,
 			State:   v1alpha1.StateIncomplete,
 			Message: fmt.Sprintf("read directory failed: %v", err),
 		}
@@ -103,9 +106,9 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 	}
 
 	// Walk entire model directory for size, file count, temp markers, and recent writes.
-	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
+	walkErr := filepath.WalkDir(dir, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return nil
+			return walkErr
 		}
 		if d.IsDir() {
 			if p != dir && strings.HasPrefix(d.Name(), ".") {
@@ -115,7 +118,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		}
 		info, infoErr := d.Info()
 		if infoErr != nil {
-			return nil
+			return infoErr
 		}
 		if info.Mode().IsRegular() && info.Size() > 0 {
 			switch strings.ToLower(filepath.Ext(d.Name())) {
@@ -150,6 +153,12 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		FileCount:    fileCount,
 		LastModified: lastMod,
 	}
+	if walkErr != nil {
+		res.State = v1alpha1.StateIncomplete
+		res.Message = fmt.Sprintf("read model files failed: %v", walkErr)
+		res.Err = walkErr
+		return res
+	}
 
 	if fileCount == 0 {
 		res.State = v1alpha1.StateIncomplete
@@ -179,6 +188,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		raw, err := os.ReadFile(filepath.Join(dir, "model_index.json"))
 		if err != nil {
 			res.Message = fmt.Sprintf("read model_index.json: %v", err)
+			res.Err = err
 			return res
 		}
 		var components map[string]any
@@ -207,6 +217,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 			componentDir, err = filepath.EvalSymlinks(componentDir)
 			if err != nil {
 				res.Message = fmt.Sprintf("component %q directory unavailable: %v", key, err)
+				res.Err = err
 				return res
 			}
 			rel, err = filepath.Rel(dir, componentDir)
@@ -217,12 +228,14 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 			entries, err := os.ReadDir(componentDir)
 			if err != nil || len(entries) == 0 {
 				res.Message = fmt.Sprintf("component %q directory is missing, unreadable or empty", key)
+				res.Err = err
 				return res
 			}
 			for _, entry := range entries {
 				if entry.Name() == "model.safetensors.index.json" || entry.Name() == "pytorch_model.bin.index.json" {
 					if err := verifyWeightIndex(componentDir, entry.Name()); err != nil {
 						res.Message = fmt.Sprintf("component %q: %v", key, err)
+						res.Err = err
 						return res
 					}
 				}
@@ -256,6 +269,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		if err := verifyWeightIndex(dir, "model.safetensors.index.json"); err != nil {
 			res.State = v1alpha1.StateIncomplete
 			res.Message = err.Error()
+			res.Err = err
 			return res
 		}
 		res.State = v1alpha1.StateReady
@@ -282,6 +296,7 @@ func CheckCompleteness(dir string, cfg config.CompletenessConfig, now time.Time)
 		if err := verifyWeightIndex(dir, "pytorch_model.bin.index.json"); err != nil {
 			res.State = v1alpha1.StateIncomplete
 			res.Message = err.Error()
+			res.Err = err
 			return res
 		}
 		res.State = v1alpha1.StateReady
@@ -349,6 +364,9 @@ func verifyWeightIndex(dir, indexName string) error {
 		}
 		info, statErr := os.Stat(cleanShard)
 		if statErr != nil {
+			if !os.IsNotExist(statErr) {
+				return fmt.Errorf("inspect shard %s: %w", shard, statErr)
+			}
 			missing = append(missing, shard)
 			continue
 		}

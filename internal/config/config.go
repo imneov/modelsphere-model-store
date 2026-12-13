@@ -32,6 +32,9 @@ type Config struct {
 	// ScanInterval controls periodic full reconciliation (default: 60s).
 	ScanInterval Duration `yaml:"scanInterval,omitempty"`
 
+	// LabelGracePeriod retains scheduling eligibility after active demand ends.
+	LabelGracePeriod Duration `yaml:"labelGracePeriod,omitempty"`
+
 	// DebounceInterval batches bursts of fsnotify events (default: 3s).
 	DebounceInterval Duration `yaml:"debounceInterval,omitempty"`
 
@@ -290,6 +293,9 @@ func (c *Config) ApplyDefaults() {
 
 // Validate checks invariants that would cause unsafe paths or invalid K8s labels.
 func (c *Config) Validate() error {
+	if c.LabelGracePeriod.Duration < 0 {
+		return fmt.Errorf("labelGracePeriod must be non-negative")
+	}
 	if len(c.ModelDirs) == 0 {
 		return fmt.Errorf("at least one modelDir must be configured")
 	}

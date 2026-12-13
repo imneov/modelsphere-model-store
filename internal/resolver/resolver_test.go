@@ -128,6 +128,35 @@ func TestChainResolverPriorityAndValidation(t *testing.T) {
 	}
 }
 
+func TestResolveSourceRefIsExactAndDoesNotFallback(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/data/model"}
+	cfg.Sources = []config.StaticSource{{Key: "model", URI: "stage:///fallback", TargetSubdir: "model"}}
+	cr := &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": v1alpha1.SchemeGroupVersion.String(), "kind": "ModelSource",
+		"metadata": map[string]any{"name": "explicit-source"},
+		"spec":     map[string]any{"labelKey": "model", "uri": "stage:///selected", "targetSubdir": "model"},
+	}}
+	dyn := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), cr)
+	r := NewChainResolver(cfg, dyn, nil, "default")
+	src, err := r.ResolveSourceRef(context.Background(), "model", "explicit-source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.URI != "stage:///selected" || src.ResolvedFrom != "modelsource-cr:explicit-source" {
+		t.Fatalf("resolved wrong source: %+v", src)
+	}
+	if _, err := r.ResolveSourceRef(context.Background(), "model", "missing"); err == nil {
+		t.Fatal("missing explicit source silently used fallback")
+	}
+	if _, err := r.ResolveSourceRef(context.Background(), "different", "explicit-source"); err == nil {
+		t.Fatal("source model key mismatch was accepted")
+	}
+	if _, err := NewChainResolver(cfg, nil, nil, "default").ResolveSourceRef(context.Background(), "model", "explicit-source"); err == nil {
+		t.Fatal("explicit source without Kubernetes client was accepted")
+	}
+}
+
 func TestTargetSubdirScannerVisibility(t *testing.T) {
 	for _, tc := range []struct {
 		path  string

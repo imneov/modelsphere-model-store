@@ -136,6 +136,25 @@ func (r *ChainResolver) Resolve(ctx context.Context, key string) (*ResolvedSourc
 	return nil, fmt.Errorf("no model source found for key %q (checked ModelSource CR, config sources, and catalogs)", key)
 }
 
+// ResolveSourceRef resolves one explicit ModelSource by name, without fallbacks.
+func (r *ChainResolver) ResolveSourceRef(ctx context.Context, key, sourceRef string) (*ResolvedSource, error) {
+	if r.dynClient == nil {
+		return nil, fmt.Errorf("cannot resolve ModelSource %q without a Kubernetes client", sourceRef)
+	}
+	u, err := r.dynClient.Resource(v1alpha1.ModelSourceGVR).Get(ctx, sourceRef, metav1.GetOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("get ModelSource %q: %w", sourceRef, err)
+	}
+	ms, err := v1alpha1.ModelSourceFromUnstructured(u)
+	if err != nil {
+		return nil, err
+	}
+	if !matchesModelSourceCR(key, ms) {
+		return nil, fmt.Errorf("ModelSource %q does not match model key %q", sourceRef, key)
+	}
+	return r.fromModelSourceCR(ctx, key, ms)
+}
+
 func (r *ChainResolver) resolveFromCR(ctx context.Context, key string) (*ResolvedSource, error) {
 	// Fast path: direct get by metadata.name == key.
 	if u, err := r.dynClient.Resource(v1alpha1.ModelSourceGVR).Get(ctx, key, metav1.GetOptions{}); err == nil {
