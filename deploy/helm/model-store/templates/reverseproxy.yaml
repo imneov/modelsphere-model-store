@@ -1,3 +1,4 @@
+{{- if .Capabilities.APIVersions.Has "iam.theriseunion.io/v1alpha1/ReverseProxy" }}
 # Routes /oapis/model-store.modelsphere.dev/v1alpha1/* to model-stored.
 apiVersion: iam.theriseunion.io/v1alpha1
 kind: ReverseProxy
@@ -17,3 +18,4 @@ spec:
   directives:
     authProxy: true
     stripPathPrefix: /oapis/model-store.modelsphere.dev/v1alpha1
+{{- end }}

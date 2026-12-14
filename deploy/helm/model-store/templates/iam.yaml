@@ -1,4 +1,4 @@
-{{- if .Values.iam.create }}
+{{- if and .Values.iam.create (.Capabilities.APIVersions.Has "iam.theriseunion.io/v1alpha1/IAMRole") }}
 {{- range $role := list
   (dict "name" "reader" "ui" "view" "verbs" (list "get"))
   (dict "name" "creator" "ui" "create" "verbs" (list "get" "create"))
