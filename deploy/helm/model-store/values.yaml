@@ -17,18 +17,9 @@ agent:
     repository: ghcr.io/modelsphere/model-store-agent
     tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
+  # Restrict to GPU/model nodes via nodeSelector or tolerations for your cluster.
   nodeSelector: {}
-  # Tolerate common GPU/NPU taints by default rather than scheduling onto control-plane nodes.
-  tolerations:
-    - key: nvidia.com/gpu
-      operator: Exists
-      effect: NoSchedule
-    - key: huawei.com/Ascend910
-      operator: Exists
-      effect: NoSchedule
-    - key: huawei.com/Ascend310P
-      operator: Exists
-      effect: NoSchedule
+  tolerations: []
   affinity: {}
   healthPort: 8081
   logLevel: info
