@@ -1,46 +1,46 @@
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
-  name: {{ include "model-store.fullname" . }}
+  name: {{ include "model-store.fullname" . }}-agent
   namespace: {{ .Release.Namespace }}
   labels:
-    {{- include "model-store.labels" . | nindent 4 }}
+    {{- include "model-store.agent.labels" . | nindent 4 }}
 spec:
   selector:
     matchLabels:
-      {{- include "model-store.selectorLabels" . | nindent 6 }}
+      {{- include "model-store.agent.selectorLabels" . | nindent 6 }}
   template:
     metadata:
       labels:
-        {{- include "model-store.selectorLabels" . | nindent 8 }}
+        {{- include "model-store.agent.selectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
     spec:
-      serviceAccountName: {{ include "model-store.serviceAccountName" . }}
+      serviceAccountName: {{ include "model-store.agent.serviceAccountName" . }}
       {{- with .Values.imagePullSecrets }}
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.nodeSelector }}
+      {{- with .Values.agent.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.tolerations }}
+      {{- with .Values.agent.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
+      {{- with .Values.agent.affinity }}
       affinity:
         {{- toYaml . | nindent 8 }}
       {{- end }}
       containers:
         - name: agent
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          image: "{{ .Values.agent.image.repository }}:{{ .Values.agent.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.agent.image.pullPolicy }}
           args:
             - --config=/etc/model-store/config.yaml
-            - --health-addr=:{{ .Values.healthPort }}
-            - --log-level={{ .Values.logLevel }}
+            - --health-addr=:{{ .Values.agent.healthPort }}
+            - --log-level={{ .Values.agent.logLevel }}
           env:
             - name: NODE_NAME
               valueFrom:
@@ -52,7 +52,7 @@ spec:
                   fieldPath: metadata.namespace
           ports:
             - name: health
-              containerPort: {{ .Values.healthPort }}
+              containerPort: {{ .Values.agent.healthPort }}
               protocol: TCP
           livenessProbe:
             httpGet:
@@ -64,10 +64,10 @@ spec:
             httpGet:
               path: /readyz
               port: health
-            initialDelaySeconds: 3
+            initialDelaySeconds: 5
             periodSeconds: 10
           resources:
-            {{- toYaml .Values.resources | nindent 12 }}
+            {{- toYaml .Values.agent.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/model-store
@@ -76,7 +76,7 @@ spec:
             - name: model-dir-{{ $i }}
               mountPath: {{ $dir }}
             {{- end }}
-            {{- with .Values.extraVolumeMounts }}
+            {{- with .Values.agent.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
@@ -89,6 +89,6 @@ spec:
             path: {{ $dir }}
             type: DirectoryOrCreate
         {{- end }}
-        {{- with .Values.extraVolumes }}
+        {{- with .Values.agent.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

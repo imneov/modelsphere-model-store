@@ -1,9 +1,9 @@
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: {{ include "model-store.fullname" . }}
+  name: {{ include "model-store.fullname" . }}-agent
   labels:
-    {{- include "model-store.labels" . | nindent 4 }}
+    {{- include "model-store.agent.labels" . | nindent 4 }}
 rules:
   - apiGroups: [""]
     resources: ["nodes"]
@@ -30,14 +30,49 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: {{ include "model-store.fullname" . }}
+  name: {{ include "model-store.fullname" . }}-agent
   labels:
-    {{- include "model-store.labels" . | nindent 4 }}
+    {{- include "model-store.agent.labels" . | nindent 4 }}
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: {{ include "model-store.fullname" . }}
+  name: {{ include "model-store.fullname" . }}-agent
 subjects:
   - kind: ServiceAccount
-    name: {{ include "model-store.serviceAccountName" . }}
+    name: {{ include "model-store.agent.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ include "model-store.fullname" . }}-server
+  labels:
+    {{- include "model-store.server.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["nodes"]
+    verbs: ["get", "list", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["nodemodels"]
+    verbs: ["get", "list", "create", "update", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["modeltasks"]
+    verbs: ["get", "list", "create", "patch"]
+  - apiGroups: ["model.modelsphere.dev"]
+    resources: ["modelsources"]
+    verbs: ["get", "list", "create", "update", "patch", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ include "model-store.fullname" . }}-server
+  labels:
+    {{- include "model-store.server.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ include "model-store.fullname" . }}-server
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "model-store.server.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}

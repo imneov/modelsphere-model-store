@@ -6,7 +6,7 @@ import { compile } from "tailwindcss";
 const require = createRequire(import.meta.url);
 const presetId = "@modelsphere/ui/tailwind-preset";
 const preset = require(presetId);
-const frontend = new URL("../frontend/", import.meta.url);
+const frontend = new URL("../../deploy/helm/model-store/frontend/", import.meta.url);
 const candidates = JSON.parse(await readFile(new URL("candidates.json", frontend), "utf8"));
 
 const compiler = await compile(`
