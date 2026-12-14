@@ -39,7 +39,7 @@ spec:
       {{- end }}
       containers:
         - name: model-stored
-          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag }}"
+          image: "{{ .Values.server.image.repository }}:{{ .Values.server.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.server.image.pullPolicy }}
           args:
             - --config=/etc/model-store/config.yaml

@@ -15,7 +15,7 @@ serviceAccount:
 agent:
   image:
     repository: ghcr.io/modelsphere/model-store-agent
-    tag: "0.1.2"
+    tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
   nodeSelector: {}
   tolerations:
@@ -38,7 +38,7 @@ server:
   replicaCount: 1
   image:
     repository: ghcr.io/modelsphere/model-stored
-    tag: "0.1.3"
+    tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
   service:
     port: 8080
