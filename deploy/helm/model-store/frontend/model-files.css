@@ -1,0 +1,729 @@
+/*! tailwindcss v4.3.3 | MIT License | https://tailwindcss.com */
+@layer properties;
+@layer utilities {
+  .mstore\:pointer-events-none {
+    pointer-events: none;
+  }
+  .mstore\:sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border-width: 0;
+  }
+  .mstore\:absolute {
+    position: absolute;
+  }
+  .mstore\:relative {
+    position: relative;
+  }
+  .mstore\:top-1\/2 {
+    top: calc(1 / 2 * 100%);
+  }
+  .mstore\:left-2\.5 {
+    left: calc(var(--spacing, 0.25rem) * 2.5);
+  }
+  .mstore\:mt-4 {
+    margin-top: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:mr-2 {
+    margin-right: calc(var(--spacing, 0.25rem) * 2);
+  }
+  .mstore\:mr-auto {
+    margin-right: auto;
+  }
+  .mstore\:mb-2 {
+    margin-bottom: calc(var(--spacing, 0.25rem) * 2);
+  }
+  .mstore\:mb-3 {
+    margin-bottom: calc(var(--spacing, 0.25rem) * 3);
+  }
+  .mstore\:ml-1 {
+    margin-left: var(--spacing, 0.25rem);
+  }
+  .mstore\:block {
+    display: block;
+  }
+  .mstore\:flex {
+    display: flex;
+  }
+  .mstore\:grid {
+    display: grid;
+  }
+  .mstore\:inline-flex {
+    display: inline-flex;
+  }
+  .mstore\:size-3 {
+    width: calc(var(--spacing, 0.25rem) * 3);
+    height: calc(var(--spacing, 0.25rem) * 3);
+  }
+  .mstore\:size-3\.5 {
+    width: calc(var(--spacing, 0.25rem) * 3.5);
+    height: calc(var(--spacing, 0.25rem) * 3.5);
+  }
+  .mstore\:size-4 {
+    width: calc(var(--spacing, 0.25rem) * 4);
+    height: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:size-5 {
+    width: calc(var(--spacing, 0.25rem) * 5);
+    height: calc(var(--spacing, 0.25rem) * 5);
+  }
+  .mstore\:size-7 {
+    width: calc(var(--spacing, 0.25rem) * 7);
+    height: calc(var(--spacing, 0.25rem) * 7);
+  }
+  .mstore\:h-1\.5 {
+    height: calc(var(--spacing, 0.25rem) * 1.5);
+  }
+  .mstore\:h-8 {
+    height: calc(var(--spacing, 0.25rem) * 8);
+  }
+  .mstore\:h-full {
+    height: 100%;
+  }
+  .mstore\:min-h-0 {
+    min-height: 0px;
+  }
+  .mstore\:w-36 {
+    width: calc(var(--spacing, 0.25rem) * 36);
+  }
+  .mstore\:w-44 {
+    width: calc(var(--spacing, 0.25rem) * 44);
+  }
+  .mstore\:w-56 {
+    width: calc(var(--spacing, 0.25rem) * 56);
+  }
+  .mstore\:w-full {
+    width: 100%;
+  }
+  .mstore\:max-w-full {
+    max-width: 100%;
+  }
+  .mstore\:min-w-0 {
+    min-width: 0px;
+  }
+  .mstore\:flex-1 {
+    flex: 1;
+  }
+  .mstore\:shrink-0 {
+    flex-shrink: 0;
+  }
+  .mstore\:-translate-y-1\/2 {
+    --tw-translate-y: calc(calc(1 / 2 * 100%) * -1);
+    translate: var(--tw-translate-x) var(--tw-translate-y);
+  }
+  .mstore\:cursor-pointer {
+    cursor: pointer;
+  }
+  .mstore\:grid-cols-2 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mstore\:flex-col {
+    flex-direction: column;
+  }
+  .mstore\:flex-wrap {
+    flex-wrap: wrap;
+  }
+  .mstore\:items-center {
+    align-items: center;
+  }
+  .mstore\:items-start {
+    align-items: flex-start;
+  }
+  .mstore\:justify-between {
+    justify-content: space-between;
+  }
+  .mstore\:gap-0 {
+    gap: 0px;
+  }
+  .mstore\:gap-1 {
+    gap: var(--spacing, 0.25rem);
+  }
+  .mstore\:gap-1\.5 {
+    gap: calc(var(--spacing, 0.25rem) * 1.5);
+  }
+  .mstore\:gap-2 {
+    gap: calc(var(--spacing, 0.25rem) * 2);
+  }
+  .mstore\:gap-3 {
+    gap: calc(var(--spacing, 0.25rem) * 3);
+  }
+  :where(.mstore\:space-y-1 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(var(--spacing, 0.25rem) * var(--tw-space-y-reverse));
+    margin-block-end: calc(var(--spacing, 0.25rem) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-1\.5 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 1.5) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 1.5) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-2 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 2) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 2) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-2\.5 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 2.5) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 2.5) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-3 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 3) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 3) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-4 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 4) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 4) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  :where(.mstore\:space-y-5 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 5) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 5) * calc(1 - var(--tw-space-y-reverse)));
+  }
+  .mstore\:truncate {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .mstore\:overflow-hidden {
+    overflow: hidden;
+  }
+  .mstore\:overflow-y-auto {
+    overflow-y: auto;
+  }
+  .mstore\:rounded {
+    border-radius: calc(var(--radius) - 2px);
+  }
+  .mstore\:rounded-full {
+    border-radius: 9999px;
+  }
+  .mstore\:rounded-md {
+    border-radius: calc(var(--radius) - 2px);
+  }
+  .mstore\:border {
+    border-style: var(--tw-border-style);
+    border-width: 1px;
+  }
+  .mstore\:border-b {
+    border-bottom-style: var(--tw-border-style);
+    border-bottom-width: 1px;
+  }
+  .mstore\:border-border {
+    border-color: var(--border);
+  }
+  .mstore\:bg-muted {
+    background-color: var(--muted);
+  }
+  .mstore\:bg-primary {
+    background-color: var(--primary);
+  }
+  .mstore\:p-0 {
+    padding: 0px;
+  }
+  .mstore\:p-1 {
+    padding: var(--spacing, 0.25rem);
+  }
+  .mstore\:p-2\.5 {
+    padding: calc(var(--spacing, 0.25rem) * 2.5);
+  }
+  .mstore\:p-3 {
+    padding: calc(var(--spacing, 0.25rem) * 3);
+  }
+  .mstore\:p-3\.5 {
+    padding: calc(var(--spacing, 0.25rem) * 3.5);
+  }
+  .mstore\:p-4 {
+    padding: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:p-6 {
+    padding: calc(var(--spacing, 0.25rem) * 6);
+  }
+  .mstore\:p-8 {
+    padding: calc(var(--spacing, 0.25rem) * 8);
+  }
+  .mstore\:px-4 {
+    padding-inline: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:py-3\.5 {
+    padding-block: calc(var(--spacing, 0.25rem) * 3.5);
+  }
+  .mstore\:py-8 {
+    padding-block: calc(var(--spacing, 0.25rem) * 8);
+  }
+  .mstore\:pl-8 {
+    padding-left: calc(var(--spacing, 0.25rem) * 8);
+  }
+  .mstore\:text-center {
+    text-align: center;
+  }
+  .mstore\:text-left {
+    text-align: left;
+  }
+  .mstore\:font-mono {
+    font-family: var(--font-inter, Inter), -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  }
+  .mstore\:text-sm {
+    font-size: var(--text-sm, 0.875rem);
+    line-height: var(--tw-leading, var(--text-sm--line-height, calc(1.25 / 0.875)));
+  }
+  .mstore\:text-xs {
+    font-size: var(--text-xs, 0.75rem);
+    line-height: var(--tw-leading, var(--text-xs--line-height, calc(1 / 0.75)));
+  }
+  .mstore\:leading-relaxed {
+    --tw-leading: var(--leading-relaxed, 1.625);
+    line-height: var(--leading-relaxed, 1.625);
+  }
+  .mstore\:font-medium {
+    --tw-font-weight: var(--font-weight-medium, 500);
+    font-weight: var(--font-weight-medium, 500);
+  }
+  .mstore\:font-semibold {
+    --tw-font-weight: var(--font-weight-semibold, 600);
+    font-weight: var(--font-weight-semibold, 600);
+  }
+  .mstore\:break-words {
+    overflow-wrap: break-word;
+  }
+  .mstore\:break-all {
+    word-break: break-all;
+  }
+  .mstore\:text-foreground {
+    color: var(--foreground);
+  }
+  .mstore\:text-muted-foreground {
+    color: var(--muted-foreground);
+  }
+  .mstore\:text-primary {
+    color: var(--primary);
+  }
+  .mstore\:underline-offset-2 {
+    text-underline-offset: 2px;
+  }
+  @media (hover: hover) {
+    .mstore\:hover\:bg-muted:hover {
+      background-color: var(--muted);
+    }
+    .mstore\:hover\:text-primary:hover {
+      color: var(--primary);
+    }
+    .mstore\:hover\:underline:hover {
+      text-decoration-line: underline;
+    }
+  }
+  .mstore\:disabled\:opacity-40:disabled {
+    opacity: 40%;
+  }
+}
+@property --tw-translate-x {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0;
+}
+@property --tw-translate-y {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0;
+}
+@property --tw-translate-z {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0;
+}
+@property --tw-space-y-reverse {
+  syntax: "*";
+  inherits: false;
+  initial-value: 0;
+}
+@property --tw-border-style {
+  syntax: "*";
+  inherits: false;
+  initial-value: solid;
+}
+@property --tw-leading {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-font-weight {
+  syntax: "*";
+  inherits: false;
+}
+@layer properties {
+  @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
+    *, ::before, ::after, ::backdrop {
+      --tw-translate-x: 0;
+      --tw-translate-y: 0;
+      --tw-translate-z: 0;
+      --tw-space-y-reverse: 0;
+      --tw-border-style: solid;
+      --tw-leading: initial;
+      --tw-font-weight: initial;
+    }
+  }
+}
+
+.mstore-page {
+  height: 100%;
+  min-height: 0;
+}
+
+.mstore-readme h1 {
+  font-size: 1.25rem;
+  font-weight: 600;
+  margin: 0.75rem 0 0.5rem;
+  line-height: 1.35;
+}
+
+.mstore-readme h2 {
+  font-size: 1.05rem;
+  font-weight: 600;
+  margin: 0.75rem 0 0.4rem;
+  line-height: 1.4;
+}
+
+.mstore-readme h3 {
+  font-size: 0.95rem;
+  font-weight: 600;
+  margin: 0.6rem 0 0.3rem;
+}
+
+.mstore-readme p {
+  margin: 0.4rem 0;
+  line-height: 1.6;
+}
+
+.mstore-readme ul {
+  margin: 0.4rem 0;
+  padding-left: 1.25rem;
+  list-style: disc;
+}
+
+.mstore-readme li {
+  margin: 0.25rem 0;
+  line-height: 1.55;
+}
+
+.mstore-readme code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  padding: 0.1rem 0.35rem;
+  border-radius: 0.25rem;
+  background: var(--muted);
+}
+
+.mstore-readme pre {
+  margin: 0.5rem 0;
+  padding: 0.75rem;
+  border-radius: 0.375rem;
+  overflow-x: auto;
+  background: var(--muted);
+}
+
+.mstore-readme pre code {
+  padding: 0;
+  background: transparent;
+}
+
+.mstore-sheet {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  gap: 0;
+  padding: 0;
+  background: var(--card);
+  color: var(--card-foreground);
+}
+
+.mstore-sheet-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 1rem;
+  min-height: 60px;
+  padding: 0.875rem 3.5rem 0.875rem 1.5rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+}
+
+.mstore-source-tabs {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.125rem;
+  padding: 0.25rem;
+  border-radius: 9999px;
+  background: var(--muted);
+}
+
+.mstore-source-tab {
+  padding: 0.375rem 0.75rem;
+  border-radius: 9999px;
+  font-size: 0.8125rem;
+  font-weight: 500;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+.mstore-source-tab:hover:not(:disabled) {
+  color: var(--foreground);
+}
+.mstore-source-tab[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px #0000000d;
+}
+.mstore-source-tab:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+
+.mstore-sheet-body {
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--surface-page, var(--muted));
+  padding: 1.25rem 1.5rem;
+}
+
+.mstore-sheet-body[data-fill="true"] {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+.mstore-grid-3 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1rem;
+  flex: 1 1 0%;
+  min-height: 0;
+  align-items: stretch;
+}
+.mstore-grid-2 {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1.25rem;
+  align-items: start;
+}
+.mstore-col {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+}
+.mstore-col > header {
+  flex-shrink: 0;
+}
+.mstore-sheet-card-content {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: hidden;
+}
+.mstore-model-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  min-height: 0;
+  flex: 1 1 0%;
+  overflow-y: auto;
+  padding: 0.875rem;
+}
+.mstore-model-readme {
+  min-height: 0;
+  flex: 1 1 0%;
+  overflow: auto;
+  padding: 1rem;
+  overflow-wrap: anywhere;
+}
+.mstore-target-content {
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.mstore-choice-card {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 100%;
+  gap: 0.375rem;
+  padding: 0.875rem;
+  border-radius: 0.5rem;
+  border: 1px solid var(--border);
+  background: var(--card);
+  text-align: left;
+  transition:
+    border-color 120ms ease,
+    background-color 120ms ease;
+  cursor: pointer;
+}
+.mstore-choice-card:hover:not(:disabled) {
+  border-color: color-mix(in oklab, var(--primary) 45%, var(--border));
+}
+.mstore-choice-card[aria-pressed="true"] {
+  border-color: var(--primary);
+  background: color-mix(in oklab, var(--primary) 6%, var(--card));
+}
+
+.mstore-config-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 0.625rem;
+  font-size: 0.75rem;
+}
+.mstore-config-preview > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding-bottom: 0.5rem;
+  border-bottom: 1px solid var(--border);
+}
+.mstore-config-preview > div:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+.mstore-config-preview dt {
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.mstore-config-preview dd {
+  min-width: 0;
+  text-align: right;
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.mstore-target-preview {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 0.375rem;
+  background: var(--background);
+}
+.mstore-target-preview dd {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+.mstore-sheet-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-shrink: 0;
+  gap: 1rem;
+  min-height: 68px;
+  padding: 1rem 1.5rem;
+  border-top: 1px solid var(--border);
+  background: var(--card);
+}
+.mstore-sheet [data-slot="tooltip-trigger"] {
+  padding: 3px;
+  margin: -3px;
+}
+
+@media (min-width: 900px) {
+  .mstore-grid-2 {
+    grid-template-columns: minmax(0, 1fr) 320px;
+  }
+}
+@media (min-width: 1024px) {
+  .mstore-grid-3 {
+    grid-template-columns: minmax(270px, 320px) minmax(0, 1fr) minmax(
+        290px,
+        330px
+      );
+  }
+}
+@media (max-width: 1023px) {
+  /* The Console sidebar is hidden on small screens; let its full Sheet fill the viewport. */
+  .mstore-sheet { --sidebar-width: 0px; }
+  .mstore-sheet-body[data-fill="true"] {
+    display: block;
+    overflow-y: auto;
+  }
+  .mstore-grid-3 {
+    min-height: auto;
+  }
+  .mstore-sheet-card-content {
+    flex: none;
+    overflow: visible;
+  }
+  .mstore-model-list {
+    flex: none;
+    max-height: 400px;
+  }
+  .mstore-model-readme {
+    flex: none;
+    max-height: 480px;
+  }
+  .mstore-target-content {
+    overflow: visible;
+  }
+}
+@media (max-width: 640px) {
+  .mstore-sheet-header {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+  .mstore-sheet-body {
+    padding: 1rem;
+  }
+  .mstore-source-tabs {
+    border-radius: 0.75rem;
+  }
+}
+
+.mstore-readme table {
+  display: block;
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.75rem 0;
+  border-collapse: collapse;
+  font-size: 0.8125rem;
+}
+.mstore-readme th,
+.mstore-readme td {
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+.mstore-readme th {
+  background: var(--muted);
+  font-weight: 600;
+}
+.mstore-readme blockquote {
+  margin: 0.75rem 0;
+  padding: 0.25rem 1rem;
+  border-left: 3px solid var(--border);
+  color: var(--muted-foreground);
+}
+.mstore-readme hr {
+  margin: 1rem 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+}
+
+@keyframes mstore-indeterminate {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(250%);
+  }
+}
+
+.mstore-progress-indeterminate {
+  width: 40%;
+  animation: mstore-indeterminate 1.4s ease-in-out infinite;
+}
