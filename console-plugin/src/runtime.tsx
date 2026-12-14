@@ -26,11 +26,11 @@ function ModelFilesPage() {
   const navigate = useNavigate();
   const { hasPermission, loading } = usePermissions();
 
-  const handleDeploy = (item: ModelFileItem) => {
+  const handleDeploy = (item: ModelFileItem, labelPrefix: string) => {
     const query = new URLSearchParams({
       deploy: "1",
       node: item.node,
-      labelPrefix: "model.modelsphere.dev",
+      labelPrefix: labelPrefix || "model.modelsphere.dev",
       localPath: item.fullPath,
       modelKey: item.key,
     });

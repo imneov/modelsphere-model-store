@@ -18,8 +18,17 @@ agent:
     tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
   nodeSelector: {}
+  # Tolerate common GPU/NPU taints by default rather than scheduling onto control-plane nodes.
   tolerations:
-    - operator: Exists
+    - key: nvidia.com/gpu
+      operator: Exists
+      effect: NoSchedule
+    - key: huawei.com/Ascend910
+      operator: Exists
+      effect: NoSchedule
+    - key: huawei.com/Ascend310P
+      operator: Exists
+      effect: NoSchedule
   affinity: {}
   healthPort: 8081
   logLevel: info

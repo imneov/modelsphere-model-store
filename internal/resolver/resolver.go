@@ -239,9 +239,11 @@ func (r *ChainResolver) finalize(ctx context.Context, key string, src *ResolvedS
 	src.TargetSubdir = cleanSub
 
 	if authRef != nil && authRef.Name != "" && r.kubeClient != nil {
-		ns := authRef.Namespace
+		ns := strings.TrimSpace(authRef.Namespace)
 		if ns == "" {
 			ns = r.defaultNS
+		} else if r.defaultNS != "" && ns != r.defaultNS {
+			return nil, fmt.Errorf("authSecretRef namespace %q is not allowed (must be empty or %q)", ns, r.defaultNS)
 		}
 		tokenKey := authRef.TokenKey
 		if tokenKey == "" {
