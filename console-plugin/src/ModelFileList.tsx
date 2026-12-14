@@ -58,7 +58,7 @@ interface ModelFileListProps {
   api: ModelStoreApi;
   canCreate: boolean;
   canDelete: boolean;
-  onDeployModel?: (item: ModelFileItem) => void;
+  onDeployModel?: (item: ModelFileItem, labelPrefix: string) => void;
 }
 
 const DEFAULT_CONFIG: StoreConfig = {
@@ -447,7 +447,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                     size="icon"
                     className="mstore:size-7"
                     aria-label="一键部署该模型"
-                    onClick={() => onDeployModel(row)}
+                    onClick={() => onDeployModel(row, storeConfig.labelPrefix)}
                   />
                 }
               >
@@ -492,7 +492,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 复制节点标签
               </DropdownMenuItem>
               {row.eligible && !taskActive(row.task) && onDeployModel && (
-                <DropdownMenuItem onClick={() => onDeployModel(row)}>
+                <DropdownMenuItem onClick={() => onDeployModel(row, storeConfig.labelPrefix)}>
                   <Rocket className="mstore:mr-2 mstore:size-3.5" />
                   使用此模型部署
                 </DropdownMenuItem>

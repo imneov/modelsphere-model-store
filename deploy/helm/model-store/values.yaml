@@ -17,9 +17,9 @@ agent:
     repository: ghcr.io/modelsphere/model-store-agent
     tag: ""            # defaults to .Chart.AppVersion
     pullPolicy: IfNotPresent
+  # Restrict to GPU/model nodes via nodeSelector or tolerations for your cluster.
   nodeSelector: {}
-  tolerations:
-    - operator: Exists
+  tolerations: []
   affinity: {}
   healthPort: 8081
   logLevel: info
