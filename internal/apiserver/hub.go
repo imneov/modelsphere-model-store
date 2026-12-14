@@ -15,18 +15,18 @@ import (
 
 // HubModel represents one search hit from ModelScope, HuggingFace, or ModelSphere Catalog.
 type HubModel struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Source      string   `json:"source"` // "modelscope" | "huggingface" | "catalog"
-	Description string   `json:"description,omitempty"`
-	Architecture string  `json:"architecture,omitempty"`
-	Task        string   `json:"task,omitempty"`
-	Tags        []string `json:"tags,omitempty"`
-	Likes       int64    `json:"likes"`
-	Downloads   int64    `json:"downloads"`
-	UpdatedAt   string   `json:"updatedAt,omitempty"`
-	SizeBytes   int64    `json:"sizeBytes,omitempty"`
-	URL         string   `json:"url,omitempty"`
+	ID           string   `json:"id"`
+	Name         string   `json:"name"`
+	Source       string   `json:"source"` // "modelscope" | "huggingface" | "catalog"
+	Description  string   `json:"description,omitempty"`
+	Architecture string   `json:"architecture,omitempty"`
+	Task         string   `json:"task,omitempty"`
+	Tags         []string `json:"tags,omitempty"`
+	Likes        int64    `json:"likes"`
+	Downloads    int64    `json:"downloads"`
+	UpdatedAt    string   `json:"updatedAt,omitempty"`
+	SizeBytes    int64    `json:"sizeBytes,omitempty"`
+	URL          string   `json:"url,omitempty"`
 }
 
 // HubSearchResponse is returned by GET /api/v1/hub/search.
@@ -111,9 +111,9 @@ func (c *HubClient) searchModelScope(ctx context.Context, query, sortBy string, 
 	}
 
 	bodyPayload := map[string]any{
-		"PageSize":       pageSize,
-		"PageNumber":     page,
-		"SortCriterion":  sortField,
+		"PageSize":        pageSize,
+		"PageNumber":      page,
+		"SortCriterion":   sortField,
 		"SingleCriterion": []any{},
 	}
 	if query != "" {
@@ -142,14 +142,14 @@ func (c *HubClient) searchModelScope(ctx context.Context, query, sortBy string, 
 			Model struct {
 				TotalCount int `json:"TotalCount"`
 				Models     []struct {
-					Path         string   `json:"Path"`
-					Name         string   `json:"Name"`
-					ChineseName  string   `json:"ChineseName"`
-					Description  string   `json:"Description"`
-					Stars        int64    `json:"Stars"`
-					Downloads    int64    `json:"Downloads"`
-					LastUpdated  int64    `json:"LastUpdatedTime"`
-					Tasks        []struct {
+					Path        string `json:"Path"`
+					Name        string `json:"Name"`
+					ChineseName string `json:"ChineseName"`
+					Description string `json:"Description"`
+					Stars       int64  `json:"Stars"`
+					Downloads   int64  `json:"Downloads"`
+					LastUpdated int64  `json:"LastUpdatedTime"`
+					Tasks       []struct {
 						Name string `json:"Name"`
 					} `json:"Tasks"`
 					Tags []string `json:"Tags"`
