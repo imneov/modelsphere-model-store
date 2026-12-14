@@ -1,0 +1,188 @@
+name: publish
+
+# The model-store-agent and model-stored images plus the unified model-store
+# Helm chart, at one version. Images go to Docker Hub (4pdosc/*) and GHCR
+# (ghcr.io/<owner>/*); the chart goes to the GHCR OCI registry, packaged
+# pointing at the GHCR images pushed beside it.
+#
+#   push to main     <appVersion>-git<sha7>
+#   tag <X> / v<X>   <X>, which must match Chart.yaml's appVersion; images also take :latest
+#   pull request     build, lint and package; nothing pushed
+#
+# Two distribution channels, each self-consistent:
+#   OCI (this workflow)   oci://ghcr.io/<owner>/charts, pointing at GHCR images
+#   helm repo             modelsphere/helm-charts, synced via hack/sync-upstream-charts.yaml pointing at 4pdosc/*
+#
+# Docker Hub push uses the organisation secrets DOCKERHUB_USERNAME and
+# DOCKERHUB_TOKEN; without them the run publishes to GHCR only.
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "[0-9]+.[0-9]+.[0-9]+*"
+      - "v[0-9]+.[0-9]+.[0-9]+*"
+  pull_request:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  HUB_AGENT_IMAGE: 4pdosc/model-store-agent
+  HUB_SERVER_IMAGE: 4pdosc/model-stored
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+      DOCKERHUB: ${{ secrets.DOCKERHUB_USERNAME != '' && secrets.DOCKERHUB_TOKEN != '' }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Version
+        id: v
+        run: |
+          set -eu
+          owner=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          app=$(sed -n 's/^appVersion: *"\{0,1\}\([^"]*\)"\{0,1\}/\1/p' deploy/helm/model-store/Chart.yaml)
+          agent_img="ghcr.io/$owner/model-store-agent"
+          server_img="ghcr.io/$owner/model-stored"
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            raw_tag=${GITHUB_REF#refs/tags/}
+            version=${raw_tag#v}
+            if [ "${version%%-*}" != "$app" ]; then
+              echo "tag $raw_tag, but deploy/helm/model-store/Chart.yaml appVersion is $app" >&2
+              exit 1
+            fi
+            agent_tags="$agent_img:$version"
+            server_tags="$server_img:$version"
+            if [[ "$version" != *-* ]]; then
+              agent_tags="$agent_tags,$agent_img:latest"
+              server_tags="$server_tags,$server_img:latest"
+            fi
+            if [ "$DOCKERHUB" = true ]; then
+              agent_tags="$agent_tags,$HUB_AGENT_IMAGE:$version"
+              server_tags="$server_tags,$HUB_SERVER_IMAGE:$version"
+              if [[ "$version" != *-* ]]; then
+                agent_tags="$agent_tags,$HUB_AGENT_IMAGE:latest"
+                server_tags="$server_tags,$HUB_SERVER_IMAGE:latest"
+              fi
+            fi
+          else
+            version="$app-git${GITHUB_SHA:0:7}"
+            agent_tags="$agent_img:$version"
+            server_tags="$server_img:$version"
+            if [ "$DOCKERHUB" = true ]; then
+              agent_tags="$agent_tags,$HUB_AGENT_IMAGE:$version"
+              server_tags="$server_tags,$HUB_SERVER_IMAGE:$version"
+            fi
+          fi
+
+          {
+            echo "version=$version"
+            echo "agent_image=$agent_img"
+            echo "server_image=$server_img"
+            echo "agent_tags=$agent_tags"
+            echo "server_tags=$server_tags"
+            echo "charts=oci://ghcr.io/$owner/charts"
+          } >>"$GITHUB_OUTPUT"
+
+          if [ "$PUSH" = true ] && [ "$DOCKERHUB" != true ]; then
+            echo "::notice::DOCKERHUB_USERNAME/DOCKERHUB_TOKEN not set; $HUB_AGENT_IMAGE and $HUB_SERVER_IMAGE not pushed, GHCR only"
+          fi
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Log in to GHCR
+        if: env.PUSH == 'true'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub
+        if: env.PUSH == 'true' && env.DOCKERHUB == 'true'
+        uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push model-store-agent
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.v.outputs.agent_tags }}
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=agent
+          cache-to: type=gha,scope=agent,mode=max
+
+      - name: Build and push model-stored
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.apiserver
+          platforms: linux/amd64,linux/arm64
+          push: ${{ env.PUSH == 'true' }}
+          tags: ${{ steps.v.outputs.server_tags }}
+          build-args: |
+            GOPROXY=https://proxy.golang.org,direct
+            GOSUMDB=sum.golang.org
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.v.outputs.version }}
+          cache-from: type=gha,scope=server
+          cache-to: type=gha,scope=server,mode=max
+
+      - name: Set up Helm
+        uses: azure/setup-helm@9bc31f4ebc9c6b171d7bfbaa5d006ae7abdb4310 # v5.0.1
+        with:
+          version: v4.3.0
+
+      - name: Package the OCI chart
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          AGENT_IMAGE: ${{ steps.v.outputs.agent_image }}
+          SERVER_IMAGE: ${{ steps.v.outputs.server_image }}
+        run: |
+          set -eu
+          sed -e "s|^    repository: .*/model-store-agent\$|    repository: $AGENT_IMAGE|" \
+              -e "s|^    repository: .*/model-stored\$|    repository: $SERVER_IMAGE|" \
+              deploy/helm/model-store/values.yaml > values.tmp
+          mv values.tmp deploy/helm/model-store/values.yaml
+          grep -q "^    repository: $AGENT_IMAGE\$" deploy/helm/model-store/values.yaml
+          grep -q "^    repository: $SERVER_IMAGE\$" deploy/helm/model-store/values.yaml
+          helm lint --strict deploy/helm/model-store
+          helm package deploy/helm/model-store --version "$VERSION" --app-version "$VERSION" --destination dist
+
+      - name: Push OCI chart to GHCR
+        if: env.PUSH == 'true'
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+          CHARTS: ${{ steps.v.outputs.charts }}
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -eu
+          printf '%s' "$TOKEN" | helm registry login ghcr.io --username "${{ github.actor }}" --password-stdin
+          helm push "dist/model-store-$VERSION.tgz" "$CHARTS"

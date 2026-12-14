@@ -6,7 +6,7 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsup && node scripts/build-styles.mjs",
-    "package": "npm run typecheck && npm run build && helm lint --strict . && helm package . -d dist",
+    "package": "npm run typecheck && npm run build && helm lint --strict ../deploy/helm/model-store && helm package ../deploy/helm/model-store -d dist",
     "preview": "vite --config preview/vite.config.ts --host 127.0.0.1 --port 5189 --strictPort",
     "preview:build": "vite build --config preview/vite.config.ts"
   },
