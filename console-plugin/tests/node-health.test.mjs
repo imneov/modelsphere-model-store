@@ -2,10 +2,13 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   describeNodeAgentIssue,
+  formatEta,
+  formatSpeed,
   hasNodeGPU,
   isNodeAgentHealthy,
   pickPreferredNode,
   suggestRepoSubdir,
+  updateTransferSample,
 } from "../src/api.ts";
 
 test("pickPreferredNode never selects unhealthy agent nodes and prefers GPU + free disk", () => {
@@ -75,4 +78,23 @@ test("suggestRepoSubdir preserves <org>/<repo> convention for hub models", () =>
   assert.equal(suggestRepoSubdir("/Qwen/Qwen3.6-35B-A3B/"), "Qwen/Qwen3.6-35B-A3B");
   assert.equal(suggestRepoSubdir("single-model"), "single-model");
   assert.equal(suggestRepoSubdir(""), "");
+});
+
+test("updateTransferSample, formatSpeed, and formatEta compute smoothed speed and remaining time", () => {
+  const t0 = 1_000_000;
+  const s0 = updateTransferSample(undefined, 100 * 1024 * 1024, t0);
+  assert.equal(s0.speedBps, undefined);
+
+  // +50 MiB in 5s => 10 MiB/s
+  const s1 = updateTransferSample(s0, 150 * 1024 * 1024, t0 + 5_000);
+  assert.equal(Math.round((s1.speedBps ?? 0) / (1024 * 1024)), 10);
+  assert.equal(formatSpeed(s1.speedBps), "10.00 MiB/s");
+  assert.equal(formatEta(150 * 1024 * 1024, 650 * 1024 * 1024, s1.speedBps), "约 50 秒");
+  assert.equal(formatEta(650 * 1024 * 1024, 650 * 1024 * 1024, s1.speedBps), "即将完成");
+
+  // Unchanged bytes within 10s preserves previous speed, after 16s decays to 0
+  const sHold = updateTransferSample(s1, 150 * 1024 * 1024, t0 + 10_000);
+  assert.equal(sHold.speedBps, s1.speedBps);
+  const sDecay = updateTransferSample(sHold, 150 * 1024 * 1024, t0 + 22_000);
+  assert.equal(sDecay.speedBps, 0);
 });

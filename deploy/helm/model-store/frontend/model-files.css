@@ -27,8 +27,17 @@
   .mstore\:left-2\.5 {
     left: calc(var(--spacing, 0.25rem) * 2.5);
   }
+  .mstore\:mt-0\.5 {
+    margin-top: calc(var(--spacing, 0.25rem) * 0.5);
+  }
   .mstore\:mt-4 {
     margin-top: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:mr-1 {
+    margin-right: var(--spacing, 0.25rem);
+  }
+  .mstore\:mr-1\.5 {
+    margin-right: calc(var(--spacing, 0.25rem) * 1.5);
   }
   .mstore\:mr-2 {
     margin-right: calc(var(--spacing, 0.25rem) * 2);
@@ -80,6 +89,12 @@
   .mstore\:h-1\.5 {
     height: calc(var(--spacing, 0.25rem) * 1.5);
   }
+  .mstore\:h-2 {
+    height: calc(var(--spacing, 0.25rem) * 2);
+  }
+  .mstore\:h-7 {
+    height: calc(var(--spacing, 0.25rem) * 7);
+  }
   .mstore\:h-8 {
     height: calc(var(--spacing, 0.25rem) * 8);
   }
@@ -88,6 +103,9 @@
   }
   .mstore\:min-h-0 {
     min-height: 0px;
+  }
+  .mstore\:w-32 {
+    width: calc(var(--spacing, 0.25rem) * 32);
   }
   .mstore\:w-36 {
     width: calc(var(--spacing, 0.25rem) * 36);
@@ -128,6 +146,9 @@
   }
   .mstore\:grid-cols-2 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .mstore\:grid-cols-3 {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .mstore\:flex-col {
     flex-direction: column;
@@ -199,6 +220,12 @@
     margin-block-start: calc(calc(var(--spacing, 0.25rem) * 5) * var(--tw-space-y-reverse));
     margin-block-end: calc(calc(var(--spacing, 0.25rem) * 5) * calc(1 - var(--tw-space-y-reverse)));
   }
+  .mstore\:gap-x-4 {
+    column-gap: calc(var(--spacing, 0.25rem) * 4);
+  }
+  .mstore\:gap-y-1 {
+    row-gap: var(--spacing, 0.25rem);
+  }
   .mstore\:truncate {
     overflow: hidden;
     text-overflow: ellipsis;
@@ -216,12 +243,19 @@
   .mstore\:rounded-full {
     border-radius: 9999px;
   }
+  .mstore\:rounded-lg {
+    border-radius: var(--radius);
+  }
   .mstore\:rounded-md {
     border-radius: calc(var(--radius) - 2px);
   }
   .mstore\:border {
     border-style: var(--tw-border-style);
     border-width: 1px;
+  }
+  .mstore\:border-t {
+    border-top-style: var(--tw-border-style);
+    border-top-width: 1px;
   }
   .mstore\:border-b {
     border-bottom-style: var(--tw-border-style);
@@ -232,6 +266,22 @@
   }
   .mstore\:bg-muted {
     background-color: var(--muted);
+  }
+  .mstore\:bg-muted\/30 {
+    background-color: var(--muted);
+  }
+  @supports (color: color-mix(in lab, red, red)) {
+    .mstore\:bg-muted\/30 {
+      background-color: color-mix(in oklab, var(--muted) 30%, transparent);
+    }
+  }
+  .mstore\:bg-muted\/40 {
+    background-color: var(--muted);
+  }
+  @supports (color: color-mix(in lab, red, red)) {
+    .mstore\:bg-muted\/40 {
+      background-color: color-mix(in oklab, var(--muted) 40%, transparent);
+    }
   }
   .mstore\:bg-primary {
     background-color: var(--primary);
@@ -260,6 +310,9 @@
   .mstore\:p-8 {
     padding: calc(var(--spacing, 0.25rem) * 8);
   }
+  .mstore\:px-2 {
+    padding-inline: calc(var(--spacing, 0.25rem) * 2);
+  }
   .mstore\:px-4 {
     padding-inline: calc(var(--spacing, 0.25rem) * 4);
   }
@@ -268,6 +321,9 @@
   }
   .mstore\:py-8 {
     padding-block: calc(var(--spacing, 0.25rem) * 8);
+  }
+  .mstore\:pt-3 {
+    padding-top: calc(var(--spacing, 0.25rem) * 3);
   }
   .mstore\:pl-4 {
     padding-left: calc(var(--spacing, 0.25rem) * 4);
@@ -328,6 +384,10 @@
   .mstore\:text-primary {
     color: var(--primary);
   }
+  .mstore\:tabular-nums {
+    --tw-numeric-spacing: tabular-nums;
+    font-variant-numeric: var(--tw-ordinal,) var(--tw-slashed-zero,) var(--tw-numeric-figure,) var(--tw-numeric-spacing,) var(--tw-numeric-fraction,);
+  }
   .mstore\:underline-offset-2 {
     text-underline-offset: 2px;
   }
@@ -379,6 +439,26 @@
   syntax: "*";
   inherits: false;
 }
+@property --tw-ordinal {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-slashed-zero {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-figure {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-spacing {
+  syntax: "*";
+  inherits: false;
+}
+@property --tw-numeric-fraction {
+  syntax: "*";
+  inherits: false;
+}
 @layer properties {
   @supports ((-webkit-hyphens: none) and (not (margin-trim: inline))) or ((-moz-orient: inline) and (not (color:rgb(from red r g b)))) {
     *, ::before, ::after, ::backdrop {
@@ -389,6 +469,11 @@
       --tw-border-style: solid;
       --tw-leading: initial;
       --tw-font-weight: initial;
+      --tw-ordinal: initial;
+      --tw-slashed-zero: initial;
+      --tw-numeric-figure: initial;
+      --tw-numeric-spacing: initial;
+      --tw-numeric-fraction: initial;
     }
   }
 }

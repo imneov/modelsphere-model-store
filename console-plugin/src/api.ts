@@ -340,6 +340,54 @@ export function pickPreferredNode(nodes: NodeSummary[]): string {
   return sorted[0]?.name ?? "";
 }
 
+export interface TransferSample {
+  bytes: number;
+  atMs: number;
+  speedBps?: number;
+}
+
+export function updateTransferSample(
+  prev: TransferSample | undefined,
+  bytes: number,
+  atMs: number,
+): TransferSample {
+  if (!prev || bytes < prev.bytes || atMs <= prev.atMs) {
+    return { bytes, atMs };
+  }
+  const deltaBytes = bytes - prev.bytes;
+  const deltaSec = (atMs - prev.atMs) / 1000;
+  if (deltaBytes === 0) {
+    return { bytes, atMs: prev.atMs, speedBps: deltaSec > 15 ? 0 : prev.speedBps };
+  }
+  const instant = deltaBytes / deltaSec;
+  const speedBps =
+    prev.speedBps && prev.speedBps > 0 ? prev.speedBps * 0.4 + instant * 0.6 : instant;
+  return { bytes, atMs, speedBps };
+}
+
+export function formatSpeed(bps?: number): string {
+  if (!bps || bps <= 0) return "—";
+  return `${formatBytes(bps)}/s`;
+}
+
+export function formatEta(
+  downloadedBytes: number,
+  expectedBytes: number,
+  speedBps?: number,
+): string {
+  if (!speedBps || speedBps <= 0 || expectedBytes <= 0) return "—";
+  const remaining = expectedBytes - downloadedBytes;
+  if (remaining <= 0) return "即将完成";
+  const sec = Math.ceil(remaining / speedBps);
+  if (sec < 60) return `约 ${sec} 秒`;
+  const min = Math.floor(sec / 60);
+  const remSec = sec % 60;
+  if (min < 60) return remSec > 0 ? `约 ${min} 分 ${remSec} 秒` : `约 ${min} 分钟`;
+  const hours = Math.floor(min / 60);
+  const remMin = min % 60;
+  return remMin > 0 ? `约 ${hours} 小时 ${remMin} 分` : `约 ${hours} 小时`;
+}
+
 export function previewLabelKey(relPath: string): string {
   const clean = relPath.trim().replace(/^\/+|\/+$/g, "");
   if (!clean) return "<key>";
