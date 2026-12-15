@@ -1012,3 +1012,319 @@ func TestListNodesAgentHealthAndCreateGuard(t *testing.T) {
 		t.Fatalf("targetSubdir = %v, want Qwen/Qwen3.6-35B-A3B", created["targetSubdir"])
 	}
 }
+
+func TestStableCreatedAtDoesNotDriftDuringDownload(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/models"}
+	cfg.Catalogs = nil
+
+	t0 := time.Date(2026, 12, 10, 8, 0, 0, 0, time.UTC)
+	t1 := t0.Add(15 * time.Minute)
+	t2 := t0.Add(30 * time.Minute)
+
+	nm := &v1alpha1.NodeModel{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: v1alpha1.NodeModelStatus{
+			NodeName: "node-a",
+			Models: []v1alpha1.NodeModelEntry{
+				{
+					Key:          "qwen",
+					Name:         "qwen",
+					RelPath:      "qwen",
+					RootDir:      "/models",
+					FullPath:     "/models/qwen",
+					State:        v1alpha1.StateDownloading,
+					File:         v1alpha1.FileStatus{State: "incomplete"},
+					LastModified: &metav1.Time{Time: t1},
+					UpdatedAt:    &metav1.Time{Time: t1},
+				},
+			},
+		},
+	}
+	nmU, _ := nm.ToUnstructured()
+	task := &v1alpha1.ModelTask{
+		ObjectMeta: metav1.ObjectMeta{Name: "task-1", CreationTimestamp: metav1.NewTime(t0)},
+		Spec:       v1alpha1.ModelTaskSpec{NodeName: "node-a", ModelKey: "qwen", Type: v1alpha1.TaskDownload, Path: "/models/qwen"},
+		Status:     v1alpha1.ModelTaskStatus{State: v1alpha1.TaskRunning, FileCount: 4, CurrentFile: "model.safetensors.part"},
+	}
+	taskU, _ := task.ToUnstructured()
+
+	kube := kubefake.NewSimpleClientset(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a"}})
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		v1alpha1.NodeModelGVR:   "NodeModelList",
+		v1alpha1.ModelTaskGVR:   "ModelTaskList",
+		v1alpha1.ModelSourceGVR: "ModelSourceList",
+	}, nmU, taskU)
+	srv := New(cfg, kube, dyn, nil, nil)
+
+	readCreatedAt := func() ModelFileItem {
+		t.Helper()
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("list = %d: %s", rec.Code, rec.Body.String())
+		}
+		var resp struct {
+			Items []ModelFileItem `json:"items"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		if len(resp.Items) != 1 {
+			t.Fatalf("got %d items, want 1", len(resp.Items))
+		}
+		return resp.Items[0]
+	}
+
+	first := readCreatedAt()
+	if first.CreatedAt != t0.Format(time.RFC3339) {
+		t.Fatalf("first CreatedAt = %q, want %q", first.CreatedAt, t0.Format(time.RFC3339))
+	}
+	if first.FileCount != 4 {
+		t.Fatalf("first FileCount = %d, want 4", first.FileCount)
+	}
+
+	// Simulate LastModified advancing on a later poll while downloading.
+	nm.Status.Models[0].LastModified = &metav1.Time{Time: t2}
+	nm.Status.Models[0].UpdatedAt = &metav1.Time{Time: t2}
+	updatedU, _ := nm.ToUnstructured()
+	if _, err := dyn.Resource(v1alpha1.NodeModelGVR).Update(t.Context(), updatedU, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+
+	second := readCreatedAt()
+	if second.CreatedAt != t0.Format(time.RFC3339) {
+		t.Fatalf("second CreatedAt drifted to %q, want stable %q", second.CreatedAt, t0.Format(time.RFC3339))
+	}
+}
+
+func TestDeleteGarbageCollectsOrphanModelSource(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/models"}
+	cfg.Catalogs = nil
+
+	nmA := &v1alpha1.NodeModel{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-a"},
+		Status: v1alpha1.NodeModelStatus{
+			NodeName: "node-a",
+			Models:   []v1alpha1.NodeModelEntry{{Key: "qwen", FullPath: "/models/qwen", State: v1alpha1.StateReady, File: v1alpha1.FileStatus{State: "ready"}}},
+		},
+	}
+	nmB := &v1alpha1.NodeModel{
+		ObjectMeta: metav1.ObjectMeta{Name: "node-b"},
+		Status: v1alpha1.NodeModelStatus{
+			NodeName: "node-b",
+			Models:   []v1alpha1.NodeModelEntry{{Key: "qwen", FullPath: "/models/qwen", State: v1alpha1.StateReady, File: v1alpha1.FileStatus{State: "ready"}}},
+		},
+	}
+	nmAU, _ := nmA.ToUnstructured()
+	nmBU, _ := nmB.ToUnstructured()
+	ms := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": v1alpha1.SchemeGroupVersion.String(),
+			"kind":       v1alpha1.ModelSourceGVK.Kind,
+			"metadata":   map[string]any{"name": "qwen"},
+			"spec":       map[string]any{"labelKey": "qwen", "uri": "ms://Qwen/qwen", "targetDir": "/models", "targetSubdir": "qwen"},
+		},
+	}
+
+	kube := kubefake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-a", Labels: map[string]string{cfg.LabelPrefix + "/qwen": "ready"}}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "node-b", Labels: map[string]string{cfg.LabelPrefix + "/qwen": "ready"}}},
+	)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		v1alpha1.NodeModelGVR:   "NodeModelList",
+		v1alpha1.ModelTaskGVR:   "ModelTaskList",
+		v1alpha1.ModelSourceGVR: "ModelSourceList",
+	}, nmAU, nmBU, ms)
+	srv := New(cfg, kube, dyn, nil, nil)
+
+	// Deleting on node-a while node-b still holds qwen MUST retain ModelSource.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/node-a/qwen?deleteDisk=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete node-a = %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), "qwen", metav1.GetOptions{}); err != nil {
+		t.Fatalf("ModelSource was removed while node-b still references it: %v", err)
+	}
+
+	// Simulate node-a cleared after delete finishes, then delete node-b (last holder).
+	nmA.Status.Models = nil
+	nmAU, _ = nmA.ToUnstructured()
+	_, _ = dyn.Resource(v1alpha1.NodeModelGVR).Update(t.Context(), nmAU, metav1.UpdateOptions{})
+
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/node-b/qwen?deleteDisk=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete node-b = %d: %s", rec.Code, rec.Body.String())
+	}
+	if _, err := dyn.Resource(v1alpha1.ModelSourceGVR).Get(t.Context(), "qwen", metav1.GetOptions{}); err == nil {
+		t.Fatal("orphan ModelSource was not garbage collected after last node deleted")
+	}
+}
+
+func TestPreDeleteReferenceCheckAndForceGuard(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/models"}
+	cfg.Catalogs = nil
+
+	nm := &v1alpha1.NodeModel{
+		ObjectMeta: metav1.ObjectMeta{Name: "h800-01"},
+		Status: v1alpha1.NodeModelStatus{
+			NodeName: "h800-01",
+			Models: []v1alpha1.NodeModelEntry{
+				{
+					Key:      "qwen36",
+					RelPath:  "Qwen/Qwen3.6-35B-A3B",
+					RootDir:  "/models",
+					FullPath: "/models/Qwen/Qwen3.6-35B-A3B",
+					State:    v1alpha1.StateReady,
+					File:     v1alpha1.FileStatus{State: "ready"},
+				},
+			},
+		},
+	}
+	nmU, _ := nm.ToUnstructured()
+
+	// Inference pod mounting parent /models and passing relPath in args.
+	vllmPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "qwen36-worker-0", Namespace: "llm-prod"},
+		Spec: corev1.PodSpec{
+			NodeName: "h800-01",
+			Volumes: []corev1.Volume{{
+				Name:         "weights",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/models"}},
+			}},
+			Containers: []corev1.Container{{
+				Name: "vllm",
+				Args: []string{"--model", "/models/Qwen/Qwen3.6-35B-A3B"},
+			}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	// Agent DaemonSet pod mounting /models MUST be ignored.
+	agentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "model-store-agent-xyz",
+			Namespace: "console-system",
+			Labels:    map[string]string{"app.kubernetes.io/name": "model-store", "app.kubernetes.io/component": "agent"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName: "h800-01",
+			Volumes: []corev1.Volume{{
+				Name:         "models",
+				VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/models"}},
+			}},
+			Containers: []corev1.Container{{Name: "agent"}},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning},
+	}
+	// Completed pod MUST be ignored.
+	donePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "old-job", Namespace: "llm-prod"},
+		Spec: corev1.PodSpec{
+			NodeName:     "h800-01",
+			NodeSelector: map[string]string{cfg.LabelPrefix + "/qwen36": "ready"},
+		},
+		Status: corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+
+	kube := kubefake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "h800-01"}},
+		vllmPod,
+		agentPod,
+		donePod,
+	)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		v1alpha1.NodeModelGVR:   "NodeModelList",
+		v1alpha1.ModelTaskGVR:   "ModelTaskList",
+		v1alpha1.ModelSourceGVR: "ModelSourceList",
+	}, nmU)
+	srv := New(cfg, kube, dyn, nil, nil)
+	srv.SetAgentPodLookup("console-system", "app.kubernetes.io/component=agent")
+
+	// 1. GET /references finds only llm-prod/qwen36-worker-0.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/model-files/h800-01/qwen36/references", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET references = %d: %s", rec.Code, rec.Body.String())
+	}
+	var report ModelReferenceReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if !report.InUse || report.ServiceReferences != 1 || len(report.Pods) != 1 || report.Pods[0].Name != "qwen36-worker-0" {
+		t.Fatalf("unexpected reference report: %+v", report)
+	}
+
+	// 2. DELETE with deleteDisk=true and without force is blocked with 409.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/h800-01/qwen36?deleteDisk=true", nil))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "llm-prod/qwen36-worker-0") {
+		t.Fatalf("DELETE in-use = %d: %s, want 409 mentioning pod", rec.Code, rec.Body.String())
+	}
+
+	// 3. DELETE with deleteDisk=true&force=true succeeds.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodDelete, "/api/v1/model-files/h800-01/qwen36?deleteDisk=true&force=true", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("force DELETE = %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestGetNodeAgentLogs(t *testing.T) {
+	cfg := config.Default()
+	cfg.Catalogs = nil
+
+	agentPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "model-store-agent-a",
+			Namespace: "console-system",
+			Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+		},
+		Spec: corev1.PodSpec{
+			NodeName:   "h800-01",
+			Containers: []corev1.Container{{Name: "agent"}},
+		},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	kube := kubefake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "h800-01"}},
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "cpu-01"}},
+		agentPod,
+	)
+	srv := New(cfg, kube, nil, nil, nil)
+	srv.SetAgentPodLookup("console-system", "app.kubernetes.io/component=agent")
+
+	// 1. Existing agent pod returns HTTP 200 with logs payload.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/h800-01/agent-logs?tailLines=100", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET agent-logs = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp AgentLogsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Pod != "model-store-agent-a" || resp.Container != "agent" || resp.AgentStatus != "Ready" || resp.Error != "" {
+		t.Fatalf("unexpected logs response: %+v", resp)
+	}
+
+	// 2. Node without agent pod returns HTTP 200 with Missing status and diagnostic error.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes/cpu-01/agent-logs", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET missing agent-logs = %d: %s", rec.Code, rec.Body.String())
+	}
+	var missResp AgentLogsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &missResp); err != nil {
+		t.Fatal(err)
+	}
+	if missResp.AgentStatus != "Missing" || missResp.Error == "" {
+		t.Fatalf("unexpected missing agent response: %+v", missResp)
+	}
+}

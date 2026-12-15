@@ -413,3 +413,43 @@ func TestDeleteTaskPathOnlyRemovesSpecifiedManagedRoot(t *testing.T) {
 		t.Fatal("accepted symlink task target")
 	}
 }
+
+func TestInspectStagingDirTracksFileLevelProgress(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".locks"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, ".locks", "m.lock"), []byte("lock"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.json"), []byte(`{"model_type":"qwen"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "model-00001.safetensors"), []byte("1234567890"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "model-00002.safetensors.part"), []byte("12345"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	prog := inspectStagingDir(dir)
+	if prog.fileCount != 3 {
+		t.Fatalf("fileCount = %d, want 3 (excluding .locks)", prog.fileCount)
+	}
+	if prog.currentFile != "model-00002.safetensors.part" {
+		t.Fatalf("currentFile = %q, want model-00002.safetensors.part", prog.currentFile)
+	}
+	if len(prog.files) != 3 || !prog.files[0].InProgress || prog.files[0].Path != "model-00002.safetensors.part" {
+		t.Fatalf("files = %+v, want .part file first with InProgress=true", prog.files)
+	}
+	if prog.totalBytes != int64(len(`{"model_type":"qwen"}`)+10+5) {
+		t.Fatalf("totalBytes = %d, unexpected", prog.totalBytes)
+	}
+
+	settled := markFilesSettled(prog.files)
+	for _, f := range settled {
+		if f.InProgress {
+			t.Fatalf("settled file still marked InProgress: %+v", f)
+		}
+	}
+}

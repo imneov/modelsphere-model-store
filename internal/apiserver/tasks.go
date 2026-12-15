@@ -208,19 +208,31 @@ func (s *Server) handleRetryModelTask(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, map[string]any{"task": task})
 }
 
-func (s *Server) projectTasks(ctx context.Context, items []ModelFileItem, nodeFilter string) ([]ModelFileItem, error) {
+func (s *Server) projectTasks(ctx context.Context, items []ModelFileItem, nodeFilter string, registeredCreated map[string]bool) ([]ModelFileItem, error) {
 	tasks, err := s.listTasks(ctx)
 	if err != nil {
 		return nil, err
 	}
 	indexes := make(map[string]int, len(items))
 	latest := make(map[string]string, len(tasks))
+	earliestTaskTime := make(map[string]time.Time, len(tasks))
 	for _, task := range tasks {
-		latest[task.Spec.NodeName+"/"+task.Spec.ModelKey] = task.Name
+		id := task.Spec.NodeName + "/" + task.Spec.ModelKey
+		latest[id] = task.Name
+		if !task.CreationTimestamp.IsZero() {
+			if prev, exists := earliestTaskTime[id]; !exists || task.CreationTimestamp.Time.Before(prev) {
+				earliestTaskTime[id] = task.CreationTimestamp.Time
+			}
+		}
 	}
 	for i := range items {
 		item := &items[i]
 		indexes[item.ID] = i
+		if !registeredCreated[item.ID] {
+			if ts, ok := earliestTaskTime[item.ID]; ok {
+				item.CreatedAt = ts.UTC().Format(time.RFC3339)
+			}
+		}
 		if item.File.State == "" {
 			item.File.State = "unknown"
 		}
@@ -255,7 +267,11 @@ func (s *Server) projectTasks(ctx context.Context, items []ModelFileItem, nodeFi
 			}
 			idx = len(items)
 			indexes[id] = idx
-			items = append(items, ModelFileItem{ID: id, Node: task.Spec.NodeName, Key: task.Spec.ModelKey, Name: task.Spec.ModelKey, FullPath: task.Spec.Path, RootDir: filepath.Dir(task.Spec.Path), RelPath: filepath.Base(task.Spec.Path), State: v1alpha1.StateIncomplete, File: v1alpha1.FileStatus{State: "unknown"}})
+			createdAt := ""
+			if ts, exists := earliestTaskTime[id]; exists {
+				createdAt = ts.UTC().Format(time.RFC3339)
+			}
+			items = append(items, ModelFileItem{ID: id, Node: task.Spec.NodeName, Key: task.Spec.ModelKey, Name: task.Spec.ModelKey, FullPath: task.Spec.Path, RootDir: filepath.Dir(task.Spec.Path), RelPath: filepath.Base(task.Spec.Path), State: v1alpha1.StateIncomplete, File: v1alpha1.FileStatus{State: "unknown"}, CreatedAt: createdAt})
 		}
 		item := &items[idx]
 		if task.Spec.Type == "delete" && !task.Status.Terminal() {
@@ -282,9 +298,22 @@ func (s *Server) projectTasks(ctx context.Context, items []ModelFileItem, nodeFi
 				if task.Status.ExpectedBytes > 0 {
 					item.ExpectedBytes = task.Status.ExpectedBytes
 				}
+				if task.Status.FileCount > 0 {
+					item.FileCount = task.Status.FileCount
+				}
 			}
 			if task.Status.Message != "" {
 				item.Message = task.Status.Message
+			}
+		}
+		if item.UpdatedAt == "" {
+			switch {
+			case task.Status.FinishedAt != nil && !task.Status.FinishedAt.IsZero():
+				item.UpdatedAt = task.Status.FinishedAt.UTC().Format(time.RFC3339)
+			case task.Status.StartedAt != nil && !task.Status.StartedAt.IsZero():
+				item.UpdatedAt = task.Status.StartedAt.UTC().Format(time.RFC3339)
+			case !task.CreationTimestamp.IsZero():
+				item.UpdatedAt = task.CreationTimestamp.UTC().Format(time.RFC3339)
 			}
 		}
 	}

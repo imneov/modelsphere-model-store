@@ -89,28 +89,61 @@ type recipeCandidate struct {
 }
 
 type ModelFileItem struct {
-	Task            *v1alpha1.ModelTask `json:"task,omitempty"`
-	File            v1alpha1.FileStatus `json:"file"`
-	Eligible        bool                `json:"eligible"`
-	MatchedRecipe   *RecipeRef          `json:"matchedRecipe,omitempty"`
-	ID              string              `json:"id"`
-	Key             string              `json:"key"`
-	Name            string              `json:"name"`
-	Source          string              `json:"source"`
-	SourceType      string              `json:"sourceType"`
-	Node            string              `json:"node"`
-	State           v1alpha1.ModelState `json:"state"`
-	RelPath         string              `json:"relPath"`
-	RootDir         string              `json:"rootDir"`
-	FullPath        string              `json:"fullPath"`
-	Format          string              `json:"format,omitempty"`
-	SizeBytes       int64               `json:"sizeBytes"`
-	DownloadedBytes int64               `json:"downloadedBytes"`
-	ExpectedBytes   int64               `json:"expectedBytes"`
-	FileCount       int                 `json:"fileCount"`
-	Message         string              `json:"message,omitempty"`
-	CreatedAt       string              `json:"createdAt,omitempty"`
-	UpdatedAt       string              `json:"updatedAt,omitempty"`
+	Task              *v1alpha1.ModelTask `json:"task,omitempty"`
+	File              v1alpha1.FileStatus `json:"file"`
+	Eligible          bool                `json:"eligible"`
+	MatchedRecipe     *RecipeRef          `json:"matchedRecipe,omitempty"`
+	ID                string              `json:"id"`
+	Key               string              `json:"key"`
+	Name              string              `json:"name"`
+	Source            string              `json:"source"`
+	SourceType        string              `json:"sourceType"`
+	Node              string              `json:"node"`
+	State             v1alpha1.ModelState `json:"state"`
+	RelPath           string              `json:"relPath"`
+	RootDir           string              `json:"rootDir"`
+	FullPath          string              `json:"fullPath"`
+	Format            string              `json:"format,omitempty"`
+	SizeBytes         int64               `json:"sizeBytes"`
+	DownloadedBytes   int64               `json:"downloadedBytes"`
+	ExpectedBytes     int64               `json:"expectedBytes"`
+	FileCount         int                 `json:"fileCount"`
+	Message           string              `json:"message,omitempty"`
+	ServiceReferences int                 `json:"serviceReferences,omitempty"`
+	InUse             bool                `json:"inUse,omitempty"`
+	CreatedAt         string              `json:"createdAt,omitempty"`
+	UpdatedAt         string              `json:"updatedAt,omitempty"`
+}
+
+type PodReference struct {
+	Namespace string `json:"namespace"`
+	Name      string `json:"name"`
+	Phase     string `json:"phase,omitempty"`
+	Reason    string `json:"reason,omitempty"`
+}
+
+type ModelReferenceReport struct {
+	Node              string         `json:"node"`
+	Key               string         `json:"key"`
+	FullPath          string         `json:"fullPath,omitempty"`
+	InUse             bool           `json:"inUse"`
+	ServiceReferences int            `json:"serviceReferences"`
+	DeploymentPlanned bool           `json:"deploymentPlanned,omitempty"`
+	PrewarmRequested  bool           `json:"prewarmRequested,omitempty"`
+	Pods              []PodReference `json:"pods,omitempty"`
+	PodCheckError     string         `json:"podCheckError,omitempty"`
+}
+
+type AgentLogsResponse struct {
+	Node        string `json:"node"`
+	Namespace   string `json:"namespace,omitempty"`
+	Pod         string `json:"pod,omitempty"`
+	Container   string `json:"container,omitempty"`
+	AgentStatus string `json:"agentStatus,omitempty"`
+	Lines       int    `json:"lines"`
+	Truncated   bool   `json:"truncated,omitempty"`
+	Logs        string `json:"logs"`
+	Error       string `json:"error,omitempty"`
 }
 
 type CreateModelFileRequest struct {
@@ -131,6 +164,7 @@ type CreateModelFileRequest struct {
 type BatchDeleteRequest struct {
 	Items      []DeleteTarget `json:"items"`
 	DeleteDisk bool           `json:"deleteDisk"`
+	Force      bool           `json:"force,omitempty"`
 }
 
 type DeleteTarget struct {
@@ -177,7 +211,9 @@ func (s *Server) registerRoutes() {
 	})
 	s.mux.HandleFunc("GET /api/v1/config", s.handleGetConfig)
 	s.mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
+	s.mux.HandleFunc("GET /api/v1/nodes/{node}/agent-logs", s.handleGetNodeAgentLogs)
 	s.mux.HandleFunc("GET /api/v1/model-files", s.handleListModelFiles)
+	s.mux.HandleFunc("GET /api/v1/model-files/{node}/{key}/references", s.handleGetModelReferences)
 	s.mux.HandleFunc("GET /api/v1/model-tasks", s.handleListModelTasks)
 	s.mux.HandleFunc("POST /api/v1/model-tasks/{name}/cancel", s.handleCancelModelTask)
 	s.mux.HandleFunc("POST /api/v1/model-tasks/{name}/retry", s.handleRetryModelTask)
@@ -264,6 +300,7 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 
 	recipes := s.loadRecipeCatalogs(ctx)
 	items := make([]ModelFileItem, 0)
+	registeredCreated := make(map[string]bool)
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
 		if nodeFilter != "" && n.Name != nodeFilter {
@@ -278,7 +315,8 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 			}
 			for _, entry := range nm.Status.Models {
 				srcDisplay, srcType := formatSource(entry.Source, msByKey[entry.Key])
-				if rp, exists := registered[entry.Key]; exists {
+				rp, hasRegistered := registered[entry.Key]
+				if hasRegistered {
 					if filepath.Clean(entry.FullPath) != filepath.Clean(rp.Path) {
 						continue
 					}
@@ -307,8 +345,13 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					FileCount:       entry.FileCount,
 					Message:         entry.Message,
 				}
+				if demand, ok := nm.Spec.Demands[entry.Key]; ok {
+					item.ServiceReferences = demand.ServiceReferences
+					item.InUse = demand.ServiceReferences > 0 || demand.DeploymentPlanned
+				}
 				source := entry.Source
-				if ms := msByKey[entry.Key]; ms != nil {
+				ms := msByKey[entry.Key]
+				if ms != nil {
 					if source == "" || source == "local" {
 						source = ms.Spec.URI
 					}
@@ -320,9 +363,15 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					item.ExpectedBytes = s.resolveExpectedBytes(ctx, source)
 				}
 				item.MatchedRecipe = matchRecipe(recipes, item.RelPath, item.Name, source)
-				if entry.LastModified != nil {
+				switch {
+				case hasRegistered && rp.AddedAt != nil:
+					item.CreatedAt = rp.AddedAt.UTC().Format(time.RFC3339)
+					registeredCreated[item.ID] = true
+				case ms != nil && !ms.CreationTimestamp.IsZero():
+					item.CreatedAt = ms.CreationTimestamp.UTC().Format(time.RFC3339)
+				case entry.LastModified != nil:
 					item.CreatedAt = entry.LastModified.UTC().Format(time.RFC3339)
-				} else if entry.UpdatedAt != nil {
+				case entry.UpdatedAt != nil:
 					item.CreatedAt = entry.UpdatedAt.UTC().Format(time.RFC3339)
 				}
 				if entry.UpdatedAt != nil {
@@ -341,9 +390,14 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 					RelPath: rp.Name, RootDir: filepath.Dir(rp.Path), FullPath: rp.Path,
 					MatchedRecipe: matchRecipe(recipes, rp.Name, rp.Name, ""),
 				}
+				if demand, ok := nm.Spec.Demands[rp.Key]; ok {
+					item.ServiceReferences = demand.ServiceReferences
+					item.InUse = demand.ServiceReferences > 0 || demand.DeploymentPlanned
+				}
 				if rp.AddedAt != nil {
 					item.CreatedAt = rp.AddedAt.UTC().Format(time.RFC3339)
 					item.UpdatedAt = item.CreatedAt
+					registeredCreated[item.ID] = true
 				}
 				items = append(items, item)
 			}
@@ -371,8 +425,12 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			source := ""
+			createdAt := ""
 			if ms != nil {
 				source = ms.Spec.URI
+				if !ms.CreationTimestamp.IsZero() {
+					createdAt = ms.CreationTimestamp.UTC().Format(time.RFC3339)
+				}
 			}
 			items = append(items, ModelFileItem{
 				MatchedRecipe: matchRecipe(recipes, rel, rel, source),
@@ -386,11 +444,12 @@ func (s *Server) handleListModelFiles(w http.ResponseWriter, r *http.Request) {
 				RelPath:       rel,
 				RootDir:       rootDir,
 				FullPath:      filepath.Join(rootDir, rel),
+				CreatedAt:     createdAt,
 			})
 		}
 	}
 
-	items, err = s.projectTasks(ctx, items, nodeFilter)
+	items, err = s.projectTasks(ctx, items, nodeFilter, registeredCreated)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
@@ -593,15 +652,16 @@ func (s *Server) handleDeleteModelFile(w http.ResponseWriter, r *http.Request) {
 	node := strings.TrimSpace(r.PathValue("node"))
 	key := strings.TrimSpace(r.PathValue("key"))
 	deleteDisk := strings.EqualFold(r.URL.Query().Get("deleteDisk"), "true")
+	force := strings.EqualFold(r.URL.Query().Get("force"), "true")
 	if node == "" || key == "" {
 		writeError(w, http.StatusBadRequest, "node and key are required")
 		return
 	}
-	if err := s.applyDelete(r.Context(), node, key, deleteDisk); err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+	if err := s.applyDeleteWithOptions(r.Context(), node, key, deleteDisk, force); err != nil {
+		writeError(w, taskHTTPStatus(err), err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "deleteDisk": deleteDisk})
+	writeJSON(w, http.StatusOK, map[string]any{"node": node, "key": key, "deleteDisk": deleteDisk, "force": force})
 }
 
 func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
@@ -615,12 +675,117 @@ func (s *Server) handleBatchDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	for _, item := range req.Items {
-		if err := s.applyDelete(r.Context(), item.Node, item.Key, req.DeleteDisk); err != nil {
-			writeError(w, http.StatusBadGateway, fmt.Sprintf("delete %s/%s: %v", item.Node, item.Key, err))
+		if err := s.applyDeleteWithOptions(r.Context(), item.Node, item.Key, req.DeleteDisk, req.Force); err != nil {
+			writeError(w, taskHTTPStatus(err), fmt.Sprintf("delete %s/%s: %v", item.Node, item.Key, err))
 			return
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"deleted": len(req.Items), "deleteDisk": req.DeleteDisk})
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": len(req.Items), "deleteDisk": req.DeleteDisk, "force": req.Force})
+}
+
+func (s *Server) handleGetModelReferences(w http.ResponseWriter, r *http.Request) {
+	node := strings.TrimSpace(r.PathValue("node"))
+	key := strings.TrimSpace(r.PathValue("key"))
+	if node == "" || key == "" {
+		writeError(w, http.StatusBadRequest, "node and key are required")
+		return
+	}
+	report := s.inspectModelReferences(r.Context(), node, key, "")
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) handleGetNodeAgentLogs(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	node := strings.TrimSpace(r.PathValue("node"))
+	if node == "" {
+		writeError(w, http.StatusBadRequest, "node is required")
+		return
+	}
+	tailLines := int64(150)
+	if raw := strings.TrimSpace(r.URL.Query().Get("tailLines")); raw != "" {
+		if parsed, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			if parsed < 1 {
+				parsed = 1
+			}
+			if parsed > 500 {
+				parsed = 500
+			}
+			tailLines = parsed
+		}
+	}
+	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
+
+	resp := AgentLogsResponse{
+		Node:      node,
+		Namespace: s.agentNamespace,
+	}
+	if s.kubeClient == nil || s.agentNamespace == "" {
+		resp.Error = "model-store agent pod namespace is not configured"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	pod, err := s.findAgentPod(ctx, node)
+	if err != nil {
+		resp.Error = fmt.Sprintf("list agent pods: %v", err)
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if pod == nil {
+		resp.AgentStatus = "Missing"
+		resp.Error = "no model-store agent pod scheduled on this node"
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	health := evaluateAgentPod(pod)
+	resp.Pod = pod.Name
+	resp.AgentStatus = health.status
+	containerName := selectAgentContainer(pod)
+	resp.Container = containerName
+
+	logOpts := &corev1.PodLogOptions{
+		Container:  containerName,
+		TailLines:  &tailLines,
+		Timestamps: true,
+	}
+	stream, err := s.kubeClient.CoreV1().Pods(s.agentNamespace).GetLogs(pod.Name, logOpts).Stream(ctx)
+	if err != nil {
+		if health.message != "" {
+			resp.Error = fmt.Sprintf("%s (%v)", health.message, err)
+		} else {
+			resp.Error = fmt.Sprintf("read container logs: %v", err)
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	defer stream.Close()
+
+	const maxLogBytes = 256 * 1024
+	data, readErr := io.ReadAll(io.LimitReader(stream, maxLogBytes+1))
+	if readErr != nil {
+		resp.Error = fmt.Sprintf("read log stream: %v", readErr)
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	if len(data) > maxLogBytes {
+		resp.Truncated = true
+		data = data[:maxLogBytes]
+	}
+	text := strings.TrimRight(string(data), "\n")
+	if text != "" {
+		lines := strings.Split(text, "\n")
+		if query != "" {
+			matched := make([]string, 0, len(lines))
+			for _, line := range lines {
+				if strings.Contains(strings.ToLower(line), query) {
+					matched = append(matched, line)
+				}
+			}
+			lines = matched
+		}
+		resp.Lines = len(lines)
+		resp.Logs = strings.Join(lines, "\n")
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRetryModelFile(w http.ResponseWriter, r *http.Request) {
@@ -666,7 +831,12 @@ func (s *Server) handleHubReadme(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDisk bool) error {
+	return s.applyDeleteWithOptions(ctx, nodeName, key, deleteDisk, false)
+}
+
+func (s *Server) applyDeleteWithOptions(ctx context.Context, nodeName, key string, deleteDisk, force bool) error {
 	var modelPath string
+	hasReadyDiskFile := false
 	if s.dynClient != nil {
 		res := s.dynClient.Resource(v1alpha1.NodeModelGVR)
 		nm, err := res.Get(ctx, nodeName, metav1.GetOptions{})
@@ -679,10 +849,15 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 				return err
 			}
 			for _, entry := range model.Status.Models {
-				if entry.Key == key && entry.FullPath != "" {
-					modelPath = entry.FullPath
-					if rel, _, inside := s.configuredLocalPath(entry.FullPath); !inside || rel == "." {
-						deleteDisk = false
+				if entry.Key == key {
+					if entry.File.State == "ready" || entry.State == v1alpha1.StateReady {
+						hasReadyDiskFile = true
+					}
+					if entry.FullPath != "" {
+						modelPath = entry.FullPath
+						if rel, _, inside := s.configuredLocalPath(entry.FullPath); !inside || rel == "." {
+							deleteDisk = false
+						}
 					}
 				}
 			}
@@ -731,11 +906,20 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 		if rel, _, inside := s.configuredLocalPath(modelPath); !inside || rel == "." {
 			return fmt.Errorf("refusing disk deletion outside a managed model directory")
 		}
+		if !force {
+			if ref := s.inspectModelReferences(ctx, nodeName, key, modelPath); ref.InUse {
+				return taskConflict{formatInUseDeleteError(ref)}
+			}
+		}
 		_, err := s.enqueueTask(ctx, nodeName, key, "delete", modelPath, "", "")
 		if err != nil {
 			return err
 		}
-		return s.updatePrewarm(ctx, nodeName, key, false)
+		if err := s.updatePrewarm(ctx, nodeName, key, false); err != nil {
+			return err
+		}
+		s.gcOrphanModelSource(ctx, nodeName, key)
+		return nil
 	}
 	if s.dynClient != nil {
 		tasks, err := s.listTasks(ctx)
@@ -767,7 +951,260 @@ func (s *Server) applyDelete(ctx context.Context, nodeName, key string, deleteDi
 			return err
 		}
 	}
-	return s.removeNodeLabel(ctx, nodeName, fullKey)
+	if err := s.removeNodeLabel(ctx, nodeName, fullKey); err != nil {
+		return err
+	}
+	if !hasReadyDiskFile {
+		s.gcOrphanModelSource(ctx, nodeName, key)
+	}
+	return nil
+}
+
+func (s *Server) gcOrphanModelSource(ctx context.Context, removedNode, key string) {
+	if s.dynClient == nil || key == "" {
+		return
+	}
+	ms := s.listModelSources(ctx)[key]
+	if ms == nil {
+		return
+	}
+	fullKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+
+	for otherNode, nm := range s.listNodeModels(ctx) {
+		if otherNode == removedNode {
+			continue
+		}
+		for _, entry := range nm.Status.Models {
+			if entry.Key == key {
+				return
+			}
+		}
+		for _, rp := range nm.Spec.RegisteredPaths {
+			if rp.Key == key {
+				return
+			}
+		}
+		if d, ok := nm.Spec.Demands[key]; ok && (d.ServiceReferences > 0 || d.DeploymentPlanned || d.PrewarmRequested) {
+			return
+		}
+	}
+
+	if s.kubeClient != nil {
+		if nodes, err := s.kubeClient.CoreV1().Nodes().List(ctx, metav1.ListOptions{}); err == nil {
+			for i := range nodes.Items {
+				n := &nodes.Items[i]
+				if n.Name == removedNode {
+					continue
+				}
+				if _, exists := n.Labels[fullKey]; exists {
+					return
+				}
+			}
+		}
+	}
+
+	if tasks, err := s.listTasks(ctx); err == nil {
+		for _, task := range tasks {
+			if task.Spec.ModelKey != key || task.Spec.NodeName == removedNode {
+				continue
+			}
+			if !task.Status.Terminal() && !task.Spec.CancelRequested && task.Spec.Type != v1alpha1.TaskDelete {
+				return
+			}
+		}
+	}
+
+	if err := s.dynClient.Resource(v1alpha1.ModelSourceGVR).Delete(ctx, ms.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		s.logger.Warn("garbage collect orphan ModelSource failed", "name", ms.Name, "key", key, "err", err)
+	}
+}
+
+func (s *Server) inspectModelReferences(ctx context.Context, nodeName, key, fullPath string) ModelReferenceReport {
+	report := ModelReferenceReport{
+		Node:     nodeName,
+		Key:      key,
+		FullPath: fullPath,
+	}
+	relPath := ""
+	if s.dynClient != nil {
+		if nm, ok := s.listNodeModels(ctx)[nodeName]; ok {
+			if demand, exists := nm.Spec.Demands[key]; exists {
+				report.ServiceReferences = demand.ServiceReferences
+				report.DeploymentPlanned = demand.DeploymentPlanned
+				report.PrewarmRequested = demand.PrewarmRequested
+			}
+			for _, entry := range nm.Status.Models {
+				if entry.Key == key {
+					if report.FullPath == "" && entry.FullPath != "" {
+						report.FullPath = entry.FullPath
+					}
+					if relPath == "" && entry.RelPath != "" {
+						relPath = entry.RelPath
+					}
+				}
+			}
+			for _, rp := range nm.Spec.RegisteredPaths {
+				if rp.Key == key {
+					if report.FullPath == "" && rp.Path != "" {
+						report.FullPath = rp.Path
+					}
+					if relPath == "" && rp.Name != "" {
+						relPath = rp.Name
+					}
+				}
+			}
+		}
+	}
+	if report.FullPath != "" && relPath == "" {
+		if rel, _, inside := s.configuredLocalPath(report.FullPath); inside && rel != "." {
+			relPath = filepath.ToSlash(rel)
+		} else {
+			relPath = filepath.Base(report.FullPath)
+		}
+	}
+
+	if s.kubeClient != nil {
+		pods, err := s.kubeClient.CoreV1().Pods(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+			FieldSelector: "spec.nodeName=" + nodeName,
+		})
+		if err != nil {
+			report.PodCheckError = err.Error()
+		} else {
+			fullLabelKey := labelkey.FullKey(s.cfg.LabelPrefix, key)
+			cleanFullPath := ""
+			if report.FullPath != "" {
+				cleanFullPath = filepath.Clean(report.FullPath)
+			}
+			for i := range pods.Items {
+				pod := &pods.Items[i]
+				if pod.Spec.NodeName != nodeName {
+					continue
+				}
+				if pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed {
+					continue
+				}
+				if isModelStoreSystemPod(pod, s.agentNamespace) {
+					continue
+				}
+				if reason := matchPodModelReference(pod, fullLabelKey, cleanFullPath, relPath); reason != "" {
+					report.Pods = append(report.Pods, PodReference{
+						Namespace: pod.Namespace,
+						Name:      pod.Name,
+						Phase:     string(pod.Status.Phase),
+						Reason:    reason,
+					})
+				}
+			}
+			sort.Slice(report.Pods, func(i, j int) bool {
+				if report.Pods[i].Namespace != report.Pods[j].Namespace {
+					return report.Pods[i].Namespace < report.Pods[j].Namespace
+				}
+				return report.Pods[i].Name < report.Pods[j].Name
+			})
+		}
+	}
+
+	if len(report.Pods) > report.ServiceReferences {
+		report.ServiceReferences = len(report.Pods)
+	}
+	report.InUse = report.ServiceReferences > 0 || report.DeploymentPlanned
+	return report
+}
+
+func isModelStoreSystemPod(pod *corev1.Pod, agentNamespace string) bool {
+	if pod.Labels["app.kubernetes.io/name"] == "model-store" {
+		return true
+	}
+	if agentNamespace != "" && pod.Namespace == agentNamespace && pod.Labels["app.kubernetes.io/component"] == "agent" {
+		return true
+	}
+	return false
+}
+
+func matchPodModelReference(pod *corev1.Pod, fullLabelKey, cleanFullPath, relPath string) string {
+	if _, ok := pod.Spec.NodeSelector[fullLabelKey]; ok {
+		return "nodeSelector"
+	}
+	if pod.Spec.Affinity != nil && pod.Spec.Affinity.NodeAffinity != nil {
+		if req := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution; req != nil {
+			for _, term := range req.NodeSelectorTerms {
+				for _, expr := range term.MatchExpressions {
+					if expr.Key == fullLabelKey {
+						return "nodeAffinity"
+					}
+				}
+			}
+		}
+	}
+	if cleanFullPath == "" {
+		return ""
+	}
+	mountsParent := false
+	for _, vol := range pod.Spec.Volumes {
+		if vol.HostPath == nil || strings.TrimSpace(vol.HostPath.Path) == "" {
+			continue
+		}
+		hp := filepath.Clean(vol.HostPath.Path)
+		if hp == cleanFullPath || strings.HasPrefix(hp, cleanFullPath+string(filepath.Separator)) {
+			return "hostPath"
+		}
+		if hp != "/" && strings.HasPrefix(cleanFullPath, hp+string(filepath.Separator)) {
+			mountsParent = true
+		}
+	}
+	if mountsParent && podReferencesPathInContainers(pod, cleanFullPath, relPath) {
+		return "hostPath+args"
+	}
+	return ""
+}
+
+func podReferencesPathInContainers(pod *corev1.Pod, cleanFullPath, relPath string) bool {
+	containers := append(append([]corev1.Container{}, pod.Spec.InitContainers...), pod.Spec.Containers...)
+	for _, c := range containers {
+		for _, s := range c.Command {
+			if strings.Contains(s, cleanFullPath) || (len(relPath) >= 2 && strings.Contains(s, relPath)) {
+				return true
+			}
+		}
+		for _, s := range c.Args {
+			if strings.Contains(s, cleanFullPath) || (len(relPath) >= 2 && strings.Contains(s, relPath)) {
+				return true
+			}
+		}
+		for _, env := range c.Env {
+			if strings.Contains(env.Value, cleanFullPath) || (len(relPath) >= 2 && strings.Contains(env.Value, relPath)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func formatInUseDeleteError(ref ModelReferenceReport) string {
+	if len(ref.Pods) > 0 {
+		names := make([]string, 0, min(len(ref.Pods), 3))
+		for i := 0; i < len(ref.Pods) && i < 3; i++ {
+			names = append(names, ref.Pods[i].Namespace+"/"+ref.Pods[i].Name)
+		}
+		suffix := ""
+		if len(ref.Pods) > 3 {
+			suffix = fmt.Sprintf(" (+%d more)", len(ref.Pods)-3)
+		}
+		return fmt.Sprintf(
+			"model %s on node %s is referenced by %d active pod(s) (%s%s); stop those services or retry with force=true",
+			ref.Key, ref.Node, len(ref.Pods), strings.Join(names, ", "), suffix,
+		)
+	}
+	if ref.DeploymentPlanned {
+		return fmt.Sprintf(
+			"model %s on node %s has an active deployment plan; cancel deployment or retry with force=true",
+			ref.Key, ref.Node,
+		)
+	}
+	return fmt.Sprintf(
+		"model %s on node %s is referenced by %d service(s); stop those services or retry with force=true",
+		ref.Key, ref.Node, ref.ServiceReferences,
+	)
 }
 
 // configuredLocalPath uses path components, so /models-other is not inside /models.
@@ -1078,6 +1515,59 @@ func detectPodNamespace() string {
 		if ns := strings.TrimSpace(string(data)); ns != "" {
 			return ns
 		}
+	}
+	return ""
+}
+
+func (s *Server) findAgentPod(ctx context.Context, nodeName string) (*corev1.Pod, error) {
+	selectors := []string{}
+	if s.agentSelector != "" {
+		selectors = append(selectors, s.agentSelector)
+	} else {
+		selectors = append(selectors, "app.kubernetes.io/component=agent", "app.kubernetes.io/name=model-store")
+	}
+
+	var pods []corev1.Pod
+	for _, sel := range selectors {
+		list, err := s.kubeClient.CoreV1().Pods(s.agentNamespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
+		if err != nil {
+			return nil, err
+		}
+		if len(list.Items) > 0 {
+			pods = list.Items
+			break
+		}
+	}
+
+	var chosen *corev1.Pod
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName != nodeName {
+			continue
+		}
+		if chosen == nil {
+			chosen = pod
+			continue
+		}
+		curHealth := evaluateAgentPod(chosen)
+		nextHealth := evaluateAgentPod(pod)
+		if !curHealth.ready && nextHealth.ready {
+			chosen = pod
+		} else if !curHealth.ready && !nextHealth.ready && chosen.DeletionTimestamp != nil && pod.DeletionTimestamp == nil {
+			chosen = pod
+		}
+	}
+	return chosen, nil
+}
+
+func selectAgentContainer(pod *corev1.Pod) string {
+	for _, c := range pod.Spec.Containers {
+		if c.Name == "agent" || strings.Contains(c.Name, "agent") {
+			return c.Name
+		}
+	}
+	if len(pod.Spec.Containers) > 0 {
+		return pod.Spec.Containers[0].Name
 	}
 	return ""
 }

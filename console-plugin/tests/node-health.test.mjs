@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   describeNodeAgentIssue,
+  detectTaskTransitions,
   formatEta,
   formatSpeed,
   hasNodeGPU,
@@ -97,4 +98,49 @@ test("updateTransferSample, formatSpeed, and formatEta compute smoothed speed an
   assert.equal(sHold.speedBps, s1.speedBps);
   const sDecay = updateTransferSample(sHold, 150 * 1024 * 1024, t0 + 22_000);
   assert.equal(sDecay.speedBps, 0);
+});
+
+test("detectTaskTransitions emits events only when active tasks reach succeeded or failed", () => {
+  const prev = new Map([
+    ["t-downloading", "running"],
+    ["t-verifying", "verifying"],
+    ["t-already-done", "succeeded"],
+    ["t-pending", "pending"],
+  ]);
+  const next = [
+    {
+      metadata: { name: "t-downloading" },
+      spec: { nodeName: "h800-01", modelKey: "qwen", type: "download", path: "/models/qwen" },
+      status: { state: "succeeded" },
+    },
+    {
+      metadata: { name: "t-verifying" },
+      spec: { nodeName: "h800-01", modelKey: "llama", type: "download", path: "/models/llama" },
+      status: { state: "failed", message: "checksum mismatch" },
+    },
+    {
+      metadata: { name: "t-already-done" },
+      spec: { nodeName: "h800-01", modelKey: "old", type: "download", path: "/models/old" },
+      status: { state: "succeeded" },
+    },
+    {
+      metadata: { name: "t-pending" },
+      spec: { nodeName: "h800-01", modelKey: "cancel-me", type: "download", path: "/models/cancel" },
+      status: { state: "cancelled" },
+    },
+    {
+      metadata: { name: "t-brand-new" },
+      spec: { nodeName: "h800-01", modelKey: "new", type: "download", path: "/models/new" },
+      status: { state: "succeeded" },
+    },
+  ];
+  const events = detectTaskTransitions(prev, next);
+  assert.equal(events.length, 2);
+  assert.deepEqual(
+    events.map((e) => [e.task.metadata.name, e.from, e.to]),
+    [
+      ["t-downloading", "running", "succeeded"],
+      ["t-verifying", "verifying", "failed"],
+    ],
+  );
 });

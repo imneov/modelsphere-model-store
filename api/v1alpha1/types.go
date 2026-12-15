@@ -165,14 +165,23 @@ type ModelTaskSpec struct {
 	CancelRequested bool   `json:"cancelRequested,omitempty"`
 }
 
+type TaskFileProgress struct {
+	Path       string `json:"path"`
+	SizeBytes  int64  `json:"sizeBytes,omitempty"`
+	InProgress bool   `json:"inProgress,omitempty"`
+}
+
 type ModelTaskStatus struct {
-	State           string       `json:"state,omitempty"`
-	Message         string       `json:"message,omitempty"`
-	Progress        int          `json:"progress,omitempty"`
-	DownloadedBytes int64        `json:"downloadedBytes,omitempty"`
-	ExpectedBytes   int64        `json:"expectedBytes,omitempty"`
-	StartedAt       *metav1.Time `json:"startedAt,omitempty"`
-	FinishedAt      *metav1.Time `json:"finishedAt,omitempty"`
+	State           string             `json:"state,omitempty"`
+	Message         string             `json:"message,omitempty"`
+	Progress        int                `json:"progress,omitempty"`
+	DownloadedBytes int64              `json:"downloadedBytes,omitempty"`
+	ExpectedBytes   int64              `json:"expectedBytes,omitempty"`
+	FileCount       int                `json:"fileCount,omitempty"`
+	CurrentFile     string             `json:"currentFile,omitempty"`
+	Files           []TaskFileProgress `json:"files,omitempty"`
+	StartedAt       *metav1.Time       `json:"startedAt,omitempty"`
+	FinishedAt      *metav1.Time       `json:"finishedAt,omitempty"`
 }
 
 func (s ModelTaskStatus) Terminal() bool {

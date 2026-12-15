@@ -1,15 +1,22 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronDown,
   Copy,
   Eye,
+  FileText,
   FolderKanban,
   MoreVertical,
   Plus,
+  RefreshCw,
   Rocket,
   RotateCcw,
   Search,
+  Terminal,
   Trash2,
+  X,
+  XCircle,
 } from "lucide-react";
 import {
   Alert,
@@ -45,6 +52,7 @@ import {
 } from "@modelsphere/ui";
 import {
   describeNodeAgentIssue,
+  detectTaskTransitions,
   formatBytes,
   formatDateTime,
   formatEta,
@@ -52,7 +60,9 @@ import {
   hasNodeGPU,
   isNodeAgentHealthy,
   updateTransferSample,
+  type AgentLogsResponse,
   type ModelFileItem,
+  type ModelReferenceReport,
   type ModelTask,
   type ModelStoreApi,
   type NodeSummary,
@@ -60,7 +70,7 @@ import {
   type StoreConfig,
   type TransferSample,
 } from "./api";
-import { AddModelFileModal } from "./AddModelFileModal";
+import { AddModelFileModal, type CreatedModelSummary } from "./AddModelFileModal";
 
 interface ModelFileListProps {
   api: ModelStoreApi;
@@ -114,6 +124,14 @@ const DEFAULT_COLUMN_VISIBILITY: Record<string, boolean> = {
   createdAt: false,
 };
 
+interface ToastNotice {
+  id: number;
+  tone: "success" | "error" | "info";
+  title: string;
+  description?: string;
+  itemId?: string;
+}
+
 export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: ModelFileListProps) {
   const [storeConfig, setStoreConfig] = useState<StoreConfig>(DEFAULT_CONFIG);
   const [nodes, setNodes] = useState<NodeSummary[]>([]);
@@ -126,6 +144,17 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const [error, setError] = useState("");
   const transferSamplesRef = useRef<Map<string, TransferSample>>(new Map());
   const [transferSpeeds, setTransferSpeeds] = useState<Record<string, number>>({});
+  const prevTaskStatesRef = useRef<Map<string, string> | null>(null);
+  const toastSeqRef = useRef(0);
+  const toastTimersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+  const [toasts, setToasts] = useState<ToastNotice[]>([]);
+
+  // Agent logs panel inside detail drawer
+  const [agentLogsOpen, setAgentLogsOpen] = useState(false);
+  const [agentLogsFilterModel, setAgentLogsFilterModel] = useState(false);
+  const [agentLogsLoading, setAgentLogsLoading] = useState(false);
+  const [agentLogs, setAgentLogs] = useState<AgentLogsResponse | null>(null);
+  const [agentLogsError, setAgentLogsError] = useState("");
 
   // Filters & table state
   const [search, setSearch] = useState("");
@@ -145,10 +174,45 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const [deleteDialog, setDeleteDialog] = useState<{
     targets: ModelFileItem[];
     deleteDisk: boolean;
+    force: boolean;
+    checkingRefs: boolean;
+    refsById: Record<string, ModelReferenceReport>;
   } | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteCheckSeqRef = useRef(0);
 
   const { copy } = useCopy();
+
+  const dismissToast = useCallback((id: number) => {
+    const timer = toastTimersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimersRef.current.delete(id);
+    }
+    setToasts((cur) => cur.filter((t) => t.id !== id));
+  }, []);
+
+  const pushToast = useCallback(
+    (notice: Omit<ToastNotice, "id">) => {
+      const id = ++toastSeqRef.current;
+      setToasts((cur) => [...cur.slice(-3), { ...notice, id }]);
+      const timer = setTimeout(() => {
+        toastTimersRef.current.delete(id);
+        setToasts((cur) => cur.filter((t) => t.id !== id));
+      }, 6500);
+      toastTimersRef.current.set(id, timer);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    const timers = toastTimersRef.current;
+    return () => {
+      timers.forEach((timer) => clearTimeout(timer));
+      timers.clear();
+    };
+  }, []);
 
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setError("");
@@ -159,6 +223,33 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         api.listModelTasks(signal),
       ]);
       if (signal?.aborted) return;
+      if (prevTaskStatesRef.current) {
+        const transitions = detectTaskTransitions(prevTaskStatesRef.current, taskList);
+        for (const ev of transitions) {
+          const typeLabel = TASK_TYPES[ev.task.spec.type] ?? "任务";
+          const itemId = `${ev.task.spec.nodeName}/${ev.task.spec.modelKey}`;
+          const matched = fileList.find((f) => f.id === itemId);
+          const displayName = matched?.name || ev.task.spec.modelKey;
+          if (ev.to === "succeeded") {
+            pushToast({
+              tone: "success",
+              title: `${typeLabel}已完成：${displayName}`,
+              description: `节点 ${ev.task.spec.nodeName} · 可点击查看最新状态`,
+              itemId: matched ? itemId : undefined,
+            });
+          } else {
+            pushToast({
+              tone: "error",
+              title: `${typeLabel}失败：${displayName}`,
+              description: ev.task.status?.message || `节点 ${ev.task.spec.nodeName} 执行失败，请查看详情与代理日志`,
+              itemId: matched ? itemId : undefined,
+            });
+          }
+        }
+      }
+      prevTaskStatesRef.current = new Map(
+        taskList.map((t) => [t.metadata.name, t.status?.state ?? "pending"]),
+      );
       setNodes(nodeList);
       setItems(fileList);
       setTasks(taskList);
@@ -183,7 +274,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     } finally {
       if (!signal?.aborted) setLoading(false);
     }
-  }, [api]);
+  }, [api, pushToast]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -206,6 +297,9 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const openDetailFor = (row: ModelFileItem | null) => {
     setDetailItemId(row?.id ?? null);
     setDetailFallback(row);
+    setAgentLogsOpen(false);
+    setAgentLogs(null);
+    setAgentLogsError("");
     setHistoryOpen(true);
   };
 
@@ -213,6 +307,40 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     () => (detailItemId ? items.find((item) => item.id === detailItemId) ?? detailFallback : null),
     [detailItemId, items, detailFallback],
   );
+
+  const loadAgentLogs = useCallback(
+    async (nodeName: string, filterQuery?: string, signal?: AbortSignal) => {
+      setAgentLogsLoading(true);
+      setAgentLogsError("");
+      try {
+        const res = await api.getAgentLogs(
+          nodeName,
+          { tailLines: 150, q: filterQuery || undefined },
+          signal,
+        );
+        if (signal?.aborted) return;
+        setAgentLogs(res);
+      } catch (err: unknown) {
+        if (signal?.aborted) return;
+        setAgentLogs(null);
+        setAgentLogsError(err instanceof Error ? err.message : "读取节点代理日志失败");
+      } finally {
+        if (!signal?.aborted) setAgentLogsLoading(false);
+      }
+    },
+    [api],
+  );
+
+  useEffect(() => {
+    if (!historyOpen || !agentLogsOpen || !activeDetailItem) return;
+    const ctrl = new AbortController();
+    void loadAgentLogs(
+      activeDetailItem.node,
+      agentLogsFilterModel ? activeDetailItem.key : undefined,
+      ctrl.signal,
+    );
+    return () => ctrl.abort();
+  }, [historyOpen, agentLogsOpen, activeDetailItem?.node, activeDetailItem?.key, agentLogsFilterModel, loadAgentLogs]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -308,24 +436,87 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   );
 
   const openDeleteFor = (targets: ModelFileItem[]) => {
-    setDeleteDialog({ targets, deleteDisk: !targets.some((t) => t.sourceType === "local-registered") });
+    const seq = ++deleteCheckSeqRef.current;
+    const hasExternal = targets.some((t) => t.sourceType === "local-registered");
+    setDeleteError(null);
+    setDeleteDialog({
+      targets,
+      deleteDisk: !hasExternal,
+      force: false,
+      checkingRefs: true,
+      refsById: {},
+    });
+    void Promise.all(
+      targets.map(async (t) => {
+        try {
+          const report = await api.getModelReferences(t.node, t.key);
+          return [t.id, report] as const;
+        } catch {
+          return null;
+        }
+      }),
+    ).then((results) => {
+      if (deleteCheckSeqRef.current !== seq) return;
+      const refsById: Record<string, ModelReferenceReport> = {};
+      for (const entry of results) {
+        if (entry) refsById[entry[0]] = entry[1];
+      }
+      setDeleteDialog((cur) => (cur ? { ...cur, checkingRefs: false, refsById } : null));
+    });
   };
+
+  const referencedDeleteTargets = useMemo(() => {
+    if (!deleteDialog) return [];
+    return deleteDialog.targets.filter(
+      (t) => deleteDialog.refsById[t.id]?.inUse || t.inUse,
+    );
+  }, [deleteDialog]);
+
+  const requiresForceDelete =
+    !!deleteDialog &&
+    deleteDialog.deleteDisk &&
+    !deleteDialog.targets.some((t) => t.sourceType === "local-registered") &&
+    referencedDeleteTargets.length > 0;
 
   const confirmDelete = async () => {
     if (!deleteDialog) return;
+    if (requiresForceDelete && !deleteDialog.force) {
+      const msg = "所选模型权重正被运行中的服务引用，请先停止相关服务，或勾选「强制删除」后再确认。";
+      setDeleteError(msg);
+      throw new Error(msg);
+    }
     setDeleteBusy(true);
+    setDeleteError(null);
     try {
       const payload = deleteDialog.targets.map((t) => ({ node: t.node, key: t.key }));
       if (payload.length === 1) {
-        await api.deleteModelFile(payload[0].node, payload[0].key, deleteDialog.deleteDisk);
+        await api.deleteModelFile(
+          payload[0].node,
+          payload[0].key,
+          deleteDialog.deleteDisk,
+          deleteDialog.force,
+        );
       } else {
-        await api.batchDelete(payload, deleteDialog.deleteDisk);
+        await api.batchDelete(payload, deleteDialog.deleteDisk, deleteDialog.force);
       }
+      const count = payload.length;
+      const removedDisk = deleteDialog.deleteDisk;
       setSelectedIds(new Set());
       setDeleteDialog(null);
+      pushToast({
+        tone: "success",
+        title: removedDisk
+          ? `已提交 ${count} 项模型文件删除任务`
+          : `已注销 ${count} 项模型文件记录`,
+        description: removedDisk
+          ? "节点代理正在后台清理权重目录，完成后将自动更新列表"
+          : "已移除节点调度标签与登记记录",
+      });
       await loadAll();
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "删除失败");
+      const msg = err instanceof Error ? err.message : "删除失败";
+      setDeleteError(msg);
+      throw err;
     } finally {
       setDeleteBusy(false);
     }
@@ -335,6 +526,12 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     try {
       if (!item.task) return;
       await api.taskAction(item.task.metadata.name, "retry");
+      pushToast({
+        tone: "info",
+        title: `已重新提交任务：${item.name}`,
+        description: `节点 ${item.node} · 正在等待节点代理认领`,
+        itemId: item.id,
+      });
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "重试任务失败");
@@ -345,6 +542,18 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
     try {
       if (action === "cancel" && item.task) await api.taskAction(item.task.metadata.name, "cancel");
       else if (action !== "cancel") await api.fileAction(item.node, item.key, action);
+      const labelMap = {
+        cancel: "已请求取消当前任务",
+        verify: "已提交文件完整性核验任务",
+        prewarm: "已提交模型预热需求",
+        "release-prewarm": "已释放模型预热需求",
+      };
+      pushToast({
+        tone: "info",
+        title: `${labelMap[action]}：${item.name}`,
+        description: `节点 ${item.node}`,
+        itemId: item.id,
+      });
       await loadAll();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "操作失败");
@@ -460,6 +669,11 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
             </button>
             <div className="mstore:text-xs mstore:text-muted-foreground">{row.file.message}</div>
             <div className="mstore:text-xs">{row.eligible ? "可调度 · ready 标签已发布" : "不可调度 · 无 ready 标签"}</div>
+            {row.inUse && (
+              <Badge variant="secondary" className="mstore:text-[11px]">
+                服务引用中{row.serviceReferences && row.serviceReferences > 0 ? ` (${row.serviceReferences})` : ""}
+              </Badge>
+            )}
             {row.eligible && <div className="mstore:break-all mstore:font-mono mstore:text-xs">{storeConfig.labelPrefix}/{row.key}=ready</div>}
           </div>
         );
@@ -878,11 +1092,24 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         existingItems={items}
         storeConfig={storeConfig}
         onClose={() => setAddModal((cur) => ({ ...cur, open: false }))}
-        onCreated={() => {
+        onCreated={(summary?: CreatedModelSummary) => {
           setPage(1);
           setSearch("");
           if (stateFilter !== "all") {
             setStateFilter("all");
+          }
+          if (summary) {
+            pushToast({
+              tone: "info",
+              title:
+                summary.source === "local"
+                  ? `已登记本地模型目录：${summary.label}`
+                  : `已提交下载任务：${summary.label}`,
+              description:
+                summary.source === "local"
+                  ? `节点 ${summary.node} · 正在后台核验文件完整性`
+                  : `节点 ${summary.node} · 可点击「查看详情」跟踪速率、文件进度与代理日志`,
+            });
           }
           void loadAll();
         }}
@@ -1019,8 +1246,149 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                         {detailTask.status.message}
                       </p>
                     )}
+                    {(detailTask.status?.currentFile || (detailTask.status?.files && detailTask.status.files.length > 0)) && (
+                      <div className="mstore:space-y-2 mstore:border-t mstore:border-border/70 mstore:pt-2.5 mstore:text-xs">
+                        <div className="mstore:flex mstore:items-center mstore:justify-between mstore:gap-2">
+                          <span className="mstore:inline-flex mstore:items-center mstore:gap-1.5 mstore:font-medium mstore:text-foreground">
+                            <FileText className="mstore:size-3.5 mstore:text-muted-foreground" />
+                            文件级进度
+                          </span>
+                          <span className="mstore:tabular-nums mstore:text-muted-foreground">
+                            已发现 {detailTask.status.fileCount ?? detailTask.status.files?.length ?? 0} 个文件
+                          </span>
+                        </div>
+                        {detailTask.status.currentFile && (
+                          <div className="mstore:rounded mstore:bg-primary/5 mstore:px-2 mstore:py-1 mstore:font-mono mstore:text-[11px] mstore:text-foreground">
+                            当前写入：<span className="mstore:break-all">{detailTask.status.currentFile}</span>
+                          </div>
+                        )}
+                        {detailTask.status.files && detailTask.status.files.length > 0 && (
+                          <div className="mstore:max-h-40 mstore:space-y-1 mstore:overflow-y-auto mstore:rounded-md mstore:border mstore:border-border/70 mstore:bg-muted/20 mstore:p-2">
+                            {detailTask.status.files.map((file) => (
+                              <div
+                                key={file.path}
+                                className="mstore:flex mstore:items-center mstore:justify-between mstore:gap-2 mstore:text-[11px]"
+                              >
+                                <span className="mstore:min-w-0 mstore:truncate mstore:font-mono mstore:text-foreground" title={file.path}>
+                                  {file.path}
+                                </span>
+                                <span className="mstore:flex mstore:shrink-0 mstore:items-center mstore:gap-1.5 mstore:tabular-nums mstore:text-muted-foreground">
+                                  <span>{formatBytes(file.sizeBytes)}</span>
+                                  <Badge
+                                    variant={file.inProgress ? "default" : "outline"}
+                                    className="mstore:px-1.5 mstore:py-0 mstore:text-[10px]"
+                                  >
+                                    {file.inProgress ? "下载中" : "已落盘"}
+                                  </Badge>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </div>
                 )}
+
+                {/* 2.5 Collapsible node agent container logs */}
+                <div className="mstore:rounded-lg mstore:border mstore:border-border mstore:p-3">
+                  <div className="mstore:flex mstore:items-center mstore:justify-between mstore:gap-2">
+                    <button
+                      type="button"
+                      className="mstore:inline-flex mstore:items-center mstore:gap-1.5 mstore:text-xs mstore:font-medium mstore:text-foreground mstore:hover:text-primary"
+                      onClick={() => setAgentLogsOpen((open) => !open)}
+                    >
+                      <Terminal className="mstore:size-3.5" />
+                      节点下载代理日志（{activeDetailItem.node}）
+                      <ChevronDown
+                        className={`mstore:size-3.5 mstore:transition-transform ${agentLogsOpen ? "mstore:rotate-180" : ""}`}
+                      />
+                    </button>
+                    {agentLogsOpen && (
+                      <div className="mstore:flex mstore:items-center mstore:gap-1">
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          size="sm"
+                          className="mstore:h-6 mstore:px-2 mstore:text-xs"
+                          disabled={agentLogsLoading}
+                          onClick={() =>
+                            void loadAgentLogs(
+                              activeDetailItem.node,
+                              agentLogsFilterModel ? activeDetailItem.key : undefined,
+                            )
+                          }
+                        >
+                          <RefreshCw className={`mstore:mr-1 mstore:size-3 ${agentLogsLoading ? "mstore:animate-spin" : ""}`} />
+                          刷新
+                        </Button>
+                        {agentLogs?.logs && (
+                          <Button
+                            type="button"
+                            variant="ghost"
+                            size="sm"
+                            className="mstore:h-6 mstore:px-2 mstore:text-xs"
+                            onClick={() => copy(agentLogs.logs)}
+                          >
+                            <Copy className="mstore:mr-1 mstore:size-3" />
+                            复制
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                  {agentLogsOpen && (
+                    <div className="mstore:mt-2.5 mstore:space-y-2 mstore:text-xs">
+                      <div className="mstore:flex mstore:flex-wrap mstore:items-center mstore:justify-between mstore:gap-2">
+                        <div className="mstore:flex mstore:flex-wrap mstore:items-center mstore:gap-1.5 mstore:text-muted-foreground">
+                          {agentLogs?.pod && (
+                            <span className="mstore:font-mono">{agentLogs.pod}</span>
+                          )}
+                          {agentLogs?.agentStatus && (
+                            <Badge variant={agentLogs.agentStatus === "Ready" ? "secondary" : "destructive"} className="mstore:text-[10px]">
+                              {agentLogs.agentStatus}
+                            </Badge>
+                          )}
+                          {agentLogs && !agentLogs.error && (
+                            <span>最近 {agentLogs.lines} 行{agentLogs.truncated ? "（已截断）" : ""}</span>
+                          )}
+                        </div>
+                        <label className="mstore:inline-flex mstore:cursor-pointer mstore:items-center mstore:gap-1.5 mstore:text-muted-foreground">
+                          <Checkbox
+                            checked={agentLogsFilterModel}
+                            onCheckedChange={(v) => setAgentLogsFilterModel(v === true)}
+                          />
+                          <span>仅看当前模型</span>
+                        </label>
+                      </div>
+                      {agentLogsLoading && !agentLogs ? (
+                        <div className="mstore:rounded-md mstore:bg-muted/40 mstore:p-3 mstore:text-muted-foreground">
+                          正在读取节点代理容器日志…
+                        </div>
+                      ) : agentLogsError ? (
+                        <Alert variant="destructive">
+                          <AlertDescription className="mstore:text-xs">{agentLogsError}</AlertDescription>
+                        </Alert>
+                      ) : agentLogs?.error ? (
+                        <Alert variant="destructive">
+                          <AlertDescription className="mstore:break-words mstore:text-xs">
+                            无法读取容器日志：{agentLogs.error}
+                          </AlertDescription>
+                        </Alert>
+                      ) : agentLogs?.logs ? (
+                        <pre className="mstore:max-h-60 mstore:overflow-auto mstore:rounded-md mstore:border mstore:border-border mstore:bg-muted/40 mstore:p-2.5 mstore:font-mono mstore:text-[11px] mstore:leading-relaxed mstore:whitespace-pre-wrap mstore:break-all">
+                          {agentLogs.logs}
+                        </pre>
+                      ) : (
+                        <div className="mstore:rounded-md mstore:bg-muted/40 mstore:p-3 mstore:text-muted-foreground">
+                          {agentLogsFilterModel
+                            ? "未在最近 150 行日志中匹配到当前模型记录，可取消勾选「仅看当前模型」查看完整日志。"
+                            : "当前暂无日志输出。"}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
 
                 {/* 3. Quick actions bar */}
                 <div className="mstore:flex mstore:flex-wrap mstore:items-center mstore:gap-2">
@@ -1136,10 +1504,14 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       <ConfirmDialog
         open={!!deleteDialog}
         onOpenChange={(open) => {
-          if (!open) setDeleteDialog(null);
+          if (!open) {
+            setDeleteDialog(null);
+            setDeleteError(null);
+          }
         }}
         tone="destructive"
         title="删除模型文件"
+        error={deleteError}
         description={
           deleteDialog ? (
             <div className="mstore:space-y-3">
@@ -1153,24 +1525,83 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                   </Badge>
                 ))}
               </div>
+              {deleteDialog.checkingRefs && (
+                <p className="mstore:text-xs mstore:text-muted-foreground">
+                  正在检查运行中的推理服务引用状态…
+                </p>
+              )}
+              {referencedDeleteTargets.length > 0 && (
+                <Alert variant="destructive">
+                  <AlertDescription className="mstore:space-y-1.5 mstore:text-xs">
+                    <div className="mstore:flex mstore:items-center mstore:gap-1.5 mstore:font-medium">
+                      <AlertTriangle className="mstore:size-3.5 mstore:shrink-0" />
+                      检测到 {referencedDeleteTargets.length} 项权重正被运行中的推理服务引用
+                    </div>
+                    <ul className="mstore:space-y-1 mstore:pl-5 mstore:list-disc">
+                      {referencedDeleteTargets.map((t) => {
+                        const report = deleteDialog.refsById[t.id];
+                        const pods = report?.pods ?? [];
+                        return (
+                          <li key={t.id} className="mstore:break-all">
+                            <span className="mstore:font-mono">{t.node}/{t.relPath}</span>
+                            {pods.length > 0 ? (
+                              <span>
+                                ：{pods.slice(0, 3).map((p) => `${p.namespace}/${p.name}`).join("、")}
+                                {pods.length > 3 ? ` 等 ${pods.length} 个 Pod` : ""}
+                              </span>
+                            ) : (
+                              <span>
+                                ：存在 {report?.serviceReferences ?? t.serviceReferences ?? 1} 个服务引用
+                                {report?.deploymentPlanned ? "或计划部署" : ""}
+                              </span>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </AlertDescription>
+                </Alert>
+              )}
               {deleteDialog.targets.some((t) => t.sourceType === "local-registered") ? (
                 <p className="mstore:text-sm mstore:text-muted-foreground">
                   包含外部注册目录，本次仅注销记录并移除节点标签，不会删除主机上的模型文件。
                 </p>
-              ) : <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-border mstore:p-2.5 mstore:text-xs">
-                <Checkbox
-                  checked={deleteDialog.deleteDisk}
-                  onCheckedChange={(v) =>
-                    setDeleteDialog((cur) => (cur ? { ...cur, deleteDisk: v === true } : null))
-                  }
-                />
-                <span>
-                  <strong className="mstore:block mstore:text-foreground">同时删除节点磁盘上的模型文件</strong>
-                  <span className="mstore:text-muted-foreground">
-                    勾选后创建删除任务并清理对应权重目录；不勾选则仅移除登记和调度需求，保留已有权重文件。
+              ) : (
+                <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-border mstore:p-2.5 mstore:text-xs">
+                  <Checkbox
+                    checked={deleteDialog.deleteDisk}
+                    onCheckedChange={(v) => {
+                      setDeleteError(null);
+                      setDeleteDialog((cur) =>
+                        cur ? { ...cur, deleteDisk: v === true, force: false } : null,
+                      );
+                    }}
+                  />
+                  <span>
+                    <strong className="mstore:block mstore:text-foreground">同时删除节点磁盘上的模型文件</strong>
+                    <span className="mstore:text-muted-foreground">
+                      勾选后创建删除任务并清理对应权重目录（若无其他节点引用将自动清理孤儿模型源）；不勾选则仅移除登记和调度需求，保留已有权重文件。
+                    </span>
                   </span>
-                </span>
-              </label>}
+                </label>
+              )}
+              {requiresForceDelete && (
+                <label className="mstore:flex mstore:cursor-pointer mstore:items-start mstore:gap-2 mstore:rounded-md mstore:border mstore:border-destructive/50 mstore:bg-destructive/5 mstore:p-2.5 mstore:text-xs">
+                  <Checkbox
+                    checked={deleteDialog.force}
+                    onCheckedChange={(v) => {
+                      setDeleteError(null);
+                      setDeleteDialog((cur) => (cur ? { ...cur, force: v === true } : null));
+                    }}
+                  />
+                  <span>
+                    <strong className="mstore:block mstore:text-destructive">我已知晓风险，强制删除正在被服务引用的权重文件</strong>
+                    <span className="mstore:text-muted-foreground">
+                      强制删除可能导致上述运行中的推理 Pod 权重读取异常或重启失败。
+                    </span>
+                  </span>
+                </label>
+              )}
               {deleteDialog.targets.some((t) => taskActive(t.task)) && (
                 <p className="mstore:text-sm mstore:text-muted-foreground">
                   正在执行的任务会先被取消。选择删除磁盘文件时，删除任务等待取消完成后再清理目录；任务记录保留在历史中。
@@ -1179,10 +1610,78 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
             </div>
           ) : undefined
         }
-        confirmLabel={deleteBusy ? "处理中…" : "确认"}
-        loading={deleteBusy}
+        confirmLabel={
+          deleteBusy
+            ? "处理中…"
+            : deleteDialog?.checkingRefs
+              ? "检查引用中…"
+              : requiresForceDelete
+                ? "强制删除"
+                : "确认"
+        }
+        loading={deleteBusy || !!deleteDialog?.checkingRefs}
         onConfirm={confirmDelete}
       />
+
+      {toasts.length > 0 && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="mstore:pointer-events-none mstore:fixed mstore:right-4 mstore:top-4 mstore:z-50 mstore:flex mstore:w-96 mstore:max-w-[calc(100vw-2rem)] mstore:flex-col mstore:gap-2"
+        >
+          {toasts.map((toast) => (
+            <div
+              key={toast.id}
+              className={`mstore:pointer-events-auto mstore:flex mstore:items-start mstore:gap-2.5 mstore:rounded-lg mstore:border mstore:bg-background mstore:p-3 mstore:shadow-lg ${
+                toast.tone === "error"
+                  ? "mstore:border-destructive/50"
+                  : toast.tone === "success"
+                    ? "mstore:border-emerald-500/40"
+                    : "mstore:border-border"
+              }`}
+            >
+              {toast.tone === "success" ? (
+                <CheckCircle2 className="mstore:mt-0.5 mstore:size-4 mstore:shrink-0 mstore:text-emerald-600" />
+              ) : toast.tone === "error" ? (
+                <XCircle className="mstore:mt-0.5 mstore:size-4 mstore:shrink-0 mstore:text-destructive" />
+              ) : (
+                <FolderKanban className="mstore:mt-0.5 mstore:size-4 mstore:shrink-0 mstore:text-primary" />
+              )}
+              <div className="mstore:min-w-0 mstore:flex-1 mstore:space-y-1">
+                <div className="mstore:break-words mstore:text-xs mstore:font-medium mstore:text-foreground">
+                  {toast.title}
+                </div>
+                {toast.description && (
+                  <div className="mstore:break-words mstore:text-xs mstore:text-muted-foreground">
+                    {toast.description}
+                  </div>
+                )}
+                {toast.itemId && (
+                  <button
+                    type="button"
+                    className="mstore:text-xs mstore:font-medium mstore:text-primary mstore:hover:underline"
+                    onClick={() => {
+                      const target = items.find((it) => it.id === toast.itemId);
+                      if (target) openDetailFor(target);
+                      dismissToast(toast.id);
+                    }}
+                  >
+                    查看详情 →
+                  </button>
+                )}
+              </div>
+              <button
+                type="button"
+                aria-label="关闭通知"
+                className="mstore:rounded mstore:p-0.5 mstore:text-muted-foreground mstore:hover:bg-muted mstore:hover:text-foreground"
+                onClick={() => dismissToast(toast.id)}
+              >
+                <X className="mstore:size-3.5" />
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

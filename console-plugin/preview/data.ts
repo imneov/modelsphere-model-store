@@ -249,6 +249,21 @@ export const demoApi: ModelStoreApi = {
     const set = new Set(targets.map((t) => `${t.node}/${t.key}`));
     demoItems = demoItems.filter((it) => !set.has(it.id));
   },
+  getModelReferences: async (node, key) => ({
+    node,
+    key,
+    inUse: false,
+    serviceReferences: 0,
+    pods: [],
+  }),
+  getAgentLogs: async (node) => ({
+    node,
+    pod: `model-store-agent-${node}`,
+    container: "agent",
+    agentStatus: "Ready",
+    lines: 2,
+    logs: `[demo] agent ready on ${node}\n[demo] watching ModelTask & NodeModel updates`,
+  }),
   retryModelFile: async (node, key) => {
     demoItems = demoItems.map((it) =>
       it.node === node && it.key === key ? { ...it, state: "downloading", message: "retrying download" } : it,

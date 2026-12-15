@@ -180,6 +180,13 @@ func (r *Reconciler) processTasks(ctx, bg context.Context, node *corev1.Node, di
 					r.downloads.StartTaskDownload(bg, t)
 				default:
 					next.DownloadedBytes, next.ExpectedBytes = job.DownloadedBytes, job.ExpectedBytes
+					next.FileCount = job.FileCount
+					next.CurrentFile = job.CurrentFile
+					if len(job.Files) > 0 {
+						next.Files = append([]v1alpha1.TaskFileProgress(nil), job.Files...)
+					} else if job.FileCount == 0 {
+						next.Files = nil
+					}
 					if job.ExpectedBytes > 0 {
 						next.Progress = min(99, int(float64(job.DownloadedBytes)*100/float64(job.ExpectedBytes)))
 					}
@@ -187,6 +194,10 @@ func (r *Reconciler) processTasks(ctx, bg context.Context, node *corev1.Node, di
 					switch {
 					case job.State == v1alpha1.StateReady:
 						next.State, next.Progress = v1alpha1.TaskSucceeded, 100
+						next.CurrentFile = ""
+						for i := range next.Files {
+							next.Files[i].InProgress = false
+						}
 						disk.Models[key] = r.scanner.InspectRegistration(spec.Path, key, filepath.Base(spec.Path))
 					case job.State == v1alpha1.StateFailed:
 						next.State = v1alpha1.TaskFailed

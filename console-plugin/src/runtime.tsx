@@ -85,7 +85,7 @@ createPlugin({
       scope: "platform",
       section: "inferences",
       parent: "inferences",
-      order: 2,
+      order: 3,
       authKey: viewPermission,
       i18nKey: "menu.modelFiles",
     },

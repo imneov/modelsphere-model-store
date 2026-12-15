@@ -8,6 +8,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -34,6 +36,9 @@ type JobSnapshot struct {
 	State           v1alpha1.ModelState
 	DownloadedBytes int64
 	ExpectedBytes   int64
+	FileCount       int
+	CurrentFile     string
+	Files           []v1alpha1.TaskFileProgress
 	Message         string
 	UpdatedAt       time.Time
 }
@@ -93,7 +98,11 @@ func (m *Manager) Snapshot() map[string]JobSnapshot {
 	defer m.mu.RUnlock()
 	out := make(map[string]JobSnapshot, len(m.jobs))
 	for k, j := range m.jobs {
-		out[k] = j.snap
+		snap := j.snap
+		if len(j.snap.Files) > 0 {
+			snap.Files = append([]v1alpha1.TaskFileProgress(nil), j.snap.Files...)
+		}
+		out[k] = snap
 	}
 	return out
 }
@@ -320,8 +329,15 @@ func (m *Manager) runDownload(ctx context.Context, key string, job *activeJob) {
 		return
 	}
 	// 6. Verify downloaded weights with Phase 1 CompletenessChecker before atomic promote.
+	finalProgress := inspectStagingDir(stagingDir)
 	m.updateJob(key, job, func(s *JobSnapshot) {
 		s.Verifying = true
+		if finalProgress.totalBytes > 0 {
+			s.DownloadedBytes = finalProgress.totalBytes
+		}
+		s.FileCount = finalProgress.fileCount
+		s.CurrentFile = ""
+		s.Files = markFilesSettled(finalProgress.files)
 		s.UpdatedAt = time.Now()
 		s.Message = "verifying downloaded weights"
 	})
@@ -410,6 +426,8 @@ func (m *Manager) completeJob(key string, job *activeJob, sizeBytes int64) {
 		s.State = v1alpha1.StateReady
 		s.Verifying = false
 		s.DownloadedBytes = sizeBytes
+		s.CurrentFile = ""
+		s.Files = markFilesSettled(s.Files)
 		s.Message = "download complete"
 		s.UpdatedAt = time.Now()
 	})
@@ -589,11 +607,20 @@ func (m *Manager) pollStagingProgress(stop <-chan struct{}, key string, job *act
 		case <-stop:
 			return
 		case <-ticker.C:
-			bytes := dirSize(stagingDir)
+			prog := inspectStagingDir(stagingDir)
 			changed := false
 			m.updateJob(key, job, func(s *JobSnapshot) {
-				if s.State == v1alpha1.StateDownloading && s.DownloadedBytes != bytes {
-					s.DownloadedBytes = bytes
+				if s.State != v1alpha1.StateDownloading {
+					return
+				}
+				if s.DownloadedBytes != prog.totalBytes ||
+					s.FileCount != prog.fileCount ||
+					s.CurrentFile != prog.currentFile ||
+					!reflect.DeepEqual(s.Files, prog.files) {
+					s.DownloadedBytes = prog.totalBytes
+					s.FileCount = prog.fileCount
+					s.CurrentFile = prog.currentFile
+					s.Files = prog.files
 					s.UpdatedAt = time.Now()
 					changed = true
 				}
@@ -725,16 +752,127 @@ func releaseModelLock(f *os.File) {
 	_ = f.Close()
 }
 
-func dirSize(root string) int64 {
-	var total int64
-	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+const maxTrackedProgressFiles = 30
+
+type stagingProgress struct {
+	totalBytes  int64
+	fileCount   int
+	currentFile string
+	files       []v1alpha1.TaskFileProgress
+}
+
+type stagedFileInfo struct {
+	path       string
+	sizeBytes  int64
+	modTime    time.Time
+	inProgress bool
+}
+
+func isTempDownloadFile(name string) bool {
+	lower := strings.ToLower(name)
+	for _, suffix := range []string{".part", ".tmp", ".downloading", ".aria2", ".incomplete"} {
+		if strings.HasSuffix(lower, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func markFilesSettled(files []v1alpha1.TaskFileProgress) []v1alpha1.TaskFileProgress {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]v1alpha1.TaskFileProgress, len(files))
+	for i, f := range files {
+		f.InProgress = false
+		out[i] = f
+	}
+	return out
+}
+
+func inspectStagingDir(root string) stagingProgress {
+	var out stagingProgress
+	var staged []stagedFileInfo
+	now := time.Now()
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
 			return nil
 		}
-		if info, statErr := d.Info(); statErr == nil {
-			total += info.Size()
+		if d.IsDir() {
+			if p != root && (d.Name() == ".locks" || d.Name() == ".git") {
+				return filepath.SkipDir
+			}
+			return nil
 		}
+		info, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		size := info.Size()
+		out.totalBytes += size
+		out.fileCount++
+		rel, relErr := filepath.Rel(root, p)
+		if relErr != nil || rel == "." {
+			rel = d.Name()
+		}
+		relSlash := filepath.ToSlash(rel)
+		inProg := isTempDownloadFile(d.Name())
+		staged = append(staged, stagedFileInfo{
+			path:       relSlash,
+			sizeBytes:  size,
+			modTime:    info.ModTime(),
+			inProgress: inProg,
+		})
 		return nil
 	})
-	return total
+	if len(staged) == 0 {
+		return out
+	}
+	hasTemp := false
+	newestIdx := 0
+	for i, f := range staged {
+		if f.inProgress {
+			hasTemp = true
+		}
+		if f.modTime.After(staged[newestIdx].modTime) {
+			newestIdx = i
+		}
+	}
+	if !hasTemp && now.Sub(staged[newestIdx].modTime) <= 15*time.Second {
+		staged[newestIdx].inProgress = true
+	}
+	sort.Slice(staged, func(i, j int) bool {
+		if staged[i].inProgress != staged[j].inProgress {
+			return staged[i].inProgress
+		}
+		if !staged[i].modTime.Equal(staged[j].modTime) {
+			return staged[i].modTime.After(staged[j].modTime)
+		}
+		if staged[i].sizeBytes != staged[j].sizeBytes {
+			return staged[i].sizeBytes > staged[j].sizeBytes
+		}
+		return staged[i].path < staged[j].path
+	})
+	for _, f := range staged {
+		if f.inProgress {
+			out.currentFile = f.path
+			break
+		}
+	}
+	if out.currentFile == "" {
+		out.currentFile = staged[0].path
+	}
+	limit := len(staged)
+	if limit > maxTrackedProgressFiles {
+		limit = maxTrackedProgressFiles
+	}
+	out.files = make([]v1alpha1.TaskFileProgress, limit)
+	for i := 0; i < limit; i++ {
+		out.files[i] = v1alpha1.TaskFileProgress{
+			Path:       staged[i].path,
+			SizeBytes:  staged[i].sizeBytes,
+			InProgress: staged[i].inProgress,
+		}
+	}
+	return out
 }

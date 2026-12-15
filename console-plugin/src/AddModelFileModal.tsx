@@ -56,6 +56,12 @@ import {
 } from "./api";
 import { MarkdownPreview } from "./MarkdownPreview";
 
+export interface CreatedModelSummary {
+  label: string;
+  node: string;
+  source: SourceProvider;
+}
+
 interface AddModelFileModalProps {
   open: boolean;
   initialSource?: SourceProvider;
@@ -64,7 +70,7 @@ interface AddModelFileModalProps {
   existingItems?: ModelFileItem[];
   storeConfig: StoreConfig;
   onClose: () => void;
-  onCreated: () => void;
+  onCreated: (summary?: CreatedModelSummary) => void;
 }
 
 const QUANT_OPTIONS = ["all", "GGUF", "FP8", "W8A8", "W4A8", "AWQ", "GPTQ"];
@@ -349,7 +355,11 @@ export function AddModelFileModal({
             },
       )
       .then(() => {
-        onCreated();
+        onCreated({
+          label: source === "local" ? localModelName || cleanLocalPath : targetSubdir.trim() || activeRepo.trim(),
+          node: selectedNode,
+          source,
+        });
         onClose();
       })
       .catch((error: unknown) => {

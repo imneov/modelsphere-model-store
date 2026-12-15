@@ -106,6 +106,25 @@ spec:
                   type: integer
                   format: int64
                   minimum: 0
+                fileCount:
+                  type: integer
+                  minimum: 0
+                currentFile:
+                  type: string
+                files:
+                  type: array
+                  items:
+                    type: object
+                    required: [path]
+                    properties:
+                      path:
+                        type: string
+                      sizeBytes:
+                        type: integer
+                        format: int64
+                        minimum: 0
+                      inProgress:
+                        type: boolean
                 startedAt:
                   type: string
                   format: date-time

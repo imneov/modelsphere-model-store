@@ -35,12 +35,51 @@ export interface RecipeRef {
   variantCount?: number;
 }
 
+export interface TaskFileProgress {
+  path: string;
+  sizeBytes?: number;
+  inProgress?: boolean;
+}
+
+export interface PodReference {
+  namespace: string;
+  name: string;
+  phase?: string;
+  reason?: string;
+}
+
+export interface ModelReferenceReport {
+  node: string;
+  key: string;
+  fullPath?: string;
+  inUse: boolean;
+  serviceReferences: number;
+  deploymentPlanned?: boolean;
+  prewarmRequested?: boolean;
+  pods?: PodReference[];
+  podCheckError?: string;
+}
+
+export interface AgentLogsResponse {
+  node: string;
+  namespace?: string;
+  pod?: string;
+  container?: string;
+  agentStatus?: string;
+  lines: number;
+  truncated?: boolean;
+  logs: string;
+  error?: string;
+}
+
 export interface ModelFileItem {
   file: { state: "unknown" | "absent" | "ready" | "incomplete"; message?: string };
   task?: ModelTask;
   eligible: boolean;
   label?: string;
   matchedRecipe?: RecipeRef;
+  serviceReferences?: number;
+  inUse?: boolean;
   id: string;
   key: string;
   name: string;
@@ -64,7 +103,16 @@ export interface ModelFileItem {
 export interface ModelTask {
   metadata: { name: string; creationTimestamp?: string };
   spec: { nodeName: string; modelKey: string; type: "download" | "verify" | "delete"; path: string; sourceRef?: string; retryOf?: string; cancelRequested?: boolean };
-  status?: { state: "pending" | "running" | "verifying" | "succeeded" | "cancelled" | "failed"; message?: string; progress?: number; downloadedBytes?: number; expectedBytes?: number };
+  status?: {
+    state: "pending" | "running" | "verifying" | "succeeded" | "cancelled" | "failed";
+    message?: string;
+    progress?: number;
+    downloadedBytes?: number;
+    expectedBytes?: number;
+    fileCount?: number;
+    currentFile?: string;
+    files?: TaskFileProgress[];
+  };
 }
 
 export interface HubModel {
@@ -132,8 +180,10 @@ export interface ModelStoreApi {
   listNodes: (signal?: AbortSignal) => Promise<NodeSummary[]>;
   listModelFiles: (params?: { node?: string; q?: string; state?: string }, signal?: AbortSignal) => Promise<ModelFileItem[]>;
   createModelFile: (req: CreateModelFileRequest) => Promise<void>;
-  deleteModelFile: (node: string, key: string, deleteDisk: boolean) => Promise<void>;
-  batchDelete: (items: Array<{ node: string; key: string }>, deleteDisk: boolean) => Promise<void>;
+  deleteModelFile: (node: string, key: string, deleteDisk: boolean, force?: boolean) => Promise<void>;
+  batchDelete: (items: Array<{ node: string; key: string }>, deleteDisk: boolean, force?: boolean) => Promise<void>;
+  getModelReferences: (node: string, key: string, signal?: AbortSignal) => Promise<ModelReferenceReport>;
+  getAgentLogs: (node: string, params?: { tailLines?: number; q?: string }, signal?: AbortSignal) => Promise<AgentLogsResponse>;
   retryModelFile: (node: string, key: string) => Promise<void>;
   searchHub: (params: {
     source: "modelscope" | "huggingface";
@@ -202,17 +252,34 @@ export function createApi(transport: Transport, base = API_BASE): ModelStoreApi 
     createModelFile: async (req) => {
       await jsonFetch("/model-files", { method: "POST", body: JSON.stringify(req) });
     },
-    deleteModelFile: async (node, key, deleteDisk) => {
+    deleteModelFile: async (node, key, deleteDisk, force = false) => {
+      const q = new URLSearchParams({ deleteDisk: deleteDisk ? "true" : "false" });
+      if (force) q.set("force", "true");
       await jsonFetch(
-        `/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}?deleteDisk=${deleteDisk ? "true" : "false"}`,
+        `/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}?${q}`,
         { method: "DELETE" },
       );
     },
-    batchDelete: async (items, deleteDisk) => {
+    batchDelete: async (items, deleteDisk, force = false) => {
       await jsonFetch("/model-files", {
         method: "DELETE",
-        body: JSON.stringify({ items, deleteDisk }),
+        body: JSON.stringify({ items, deleteDisk, ...(force ? { force: true } : {}) }),
       });
+    },
+    getModelReferences: (node, key, signal) =>
+      jsonFetch<ModelReferenceReport>(
+        `/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}/references`,
+        { signal },
+      ),
+    getAgentLogs: (node, params, signal) => {
+      const q = new URLSearchParams();
+      if (params?.tailLines) q.set("tailLines", String(params.tailLines));
+      if (params?.q) q.set("q", params.q);
+      const suffix = q.size ? `?${q}` : "";
+      return jsonFetch<AgentLogsResponse>(
+        `/nodes/${encodeURIComponent(node)}/agent-logs${suffix}`,
+        { signal },
+      );
     },
     retryModelFile: async (node, key) => {
       await jsonFetch(`/model-files/${encodeURIComponent(node)}/${encodeURIComponent(key)}/retry`, {
@@ -395,4 +462,32 @@ export function previewLabelKey(relPath: string): string {
   if (!clean.includes("/") && clean.length <= 63 && valid) return clean;
   const sanitized = clean.replace(/[^A-Za-z0-9_.-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 54);
   return `${sanitized || "m"}-<hash>`;
+}
+
+export interface TaskTransitionEvent {
+  task: ModelTask;
+  from: string;
+  to: "succeeded" | "failed";
+}
+
+const ACTIVE_TASK_STATES = new Set(["pending", "running", "verifying"]);
+
+/**
+ * Detect tasks that transitioned from an active state to succeeded or failed
+ * between polls, so the UI can emit completion/failure toast notifications
+ * without firing on initial page load.
+ */
+export function detectTaskTransitions(
+  prevStates: Map<string, string>,
+  nextTasks: ModelTask[],
+): TaskTransitionEvent[] {
+  const events: TaskTransitionEvent[] = [];
+  for (const task of nextTasks) {
+    const prev = prevStates.get(task.metadata.name);
+    const cur = task.status?.state ?? "pending";
+    if (prev && ACTIVE_TASK_STATES.has(prev) && (cur === "succeeded" || cur === "failed")) {
+      events.push({ task, from: prev, to: cur });
+    }
+  }
+  return events;
 }
