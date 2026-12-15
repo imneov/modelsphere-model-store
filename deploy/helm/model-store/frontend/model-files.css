@@ -117,8 +117,14 @@
     --tw-translate-y: calc(calc(1 / 2 * 100%) * -1);
     translate: var(--tw-translate-x) var(--tw-translate-y);
   }
+  .mstore\:cursor-help {
+    cursor: help;
+  }
   .mstore\:cursor-pointer {
     cursor: pointer;
+  }
+  .mstore\:list-disc {
+    list-style-type: disc;
   }
   .mstore\:grid-cols-2 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -152,6 +158,11 @@
   }
   .mstore\:gap-3 {
     gap: calc(var(--spacing, 0.25rem) * 3);
+  }
+  :where(.mstore\:space-y-0\.5 > :not(:last-child)) {
+    --tw-space-y-reverse: 0;
+    margin-block-start: calc(calc(var(--spacing, 0.25rem) * 0.5) * var(--tw-space-y-reverse));
+    margin-block-end: calc(calc(var(--spacing, 0.25rem) * 0.5) * calc(1 - var(--tw-space-y-reverse)));
   }
   :where(.mstore\:space-y-1 > :not(:last-child)) {
     --tw-space-y-reverse: 0;
@@ -258,6 +269,9 @@
   .mstore\:py-8 {
     padding-block: calc(var(--spacing, 0.25rem) * 8);
   }
+  .mstore\:pl-4 {
+    padding-left: calc(var(--spacing, 0.25rem) * 4);
+  }
   .mstore\:pl-8 {
     padding-left: calc(var(--spacing, 0.25rem) * 8);
   }
@@ -278,6 +292,9 @@
     font-size: var(--text-xs, 0.75rem);
     line-height: var(--tw-leading, var(--text-xs--line-height, calc(1 / 0.75)));
   }
+  .mstore\:text-\[11px\] {
+    font-size: 11px;
+  }
   .mstore\:leading-relaxed {
     --tw-leading: var(--leading-relaxed, 1.625);
     line-height: var(--leading-relaxed, 1.625);
@@ -295,6 +312,12 @@
   }
   .mstore\:break-all {
     word-break: break-all;
+  }
+  .mstore\:text-amber-600 {
+    color: var(--color-amber-600, oklch(66.6% 0.179 58.318));
+  }
+  .mstore\:text-destructive {
+    color: var(--destructive);
   }
   .mstore\:text-foreground {
     color: var(--foreground);

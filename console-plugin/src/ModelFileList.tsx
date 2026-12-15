@@ -43,8 +43,11 @@ import {
   type StatusVariant,
 } from "@modelsphere/ui";
 import {
+  describeNodeAgentIssue,
   formatBytes,
   formatDateTime,
+  hasNodeGPU,
+  isNodeAgentHealthy,
   type ModelFileItem,
   type ModelTask,
   type ModelStoreApi,
@@ -136,14 +139,12 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
   const loadAll = useCallback(async (signal?: AbortSignal) => {
     setError("");
     try {
-      const [cfg, nodeList, fileList, taskList] = await Promise.all([
-        api.getConfig(signal).catch(() => DEFAULT_CONFIG),
+      const [nodeList, fileList, taskList] = await Promise.all([
         api.listNodes(signal),
         api.listModelFiles(undefined, signal),
         api.listModelTasks(signal),
       ]);
       if (signal?.aborted) return;
-      setStoreConfig(cfg);
       setNodes(nodeList);
       setItems(fileList);
       setTasks(taskList);
@@ -154,6 +155,24 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       if (!signal?.aborted) setLoading(false);
     }
   }, [api]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void api
+      .getConfig(ctrl.signal)
+      .then((cfg) => {
+        if (!ctrl.signal.aborted) setStoreConfig(cfg);
+      })
+      .catch(() => {
+        // fall back to DEFAULT_CONFIG
+      });
+    return () => ctrl.abort();
+  }, [api]);
+
+  const nodeMap = useMemo(
+    () => new Map(nodes.map((node) => [node.name, node])),
+    [nodes],
+  );
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -355,8 +374,33 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       key: "node",
       title: "节点",
       sortable: true,
-      width: 150,
-      render: (row) => <span className="mstore:font-mono mstore:text-xs">{row.node}</span>,
+      width: 170,
+      render: (row) => {
+        const nodeInfo = nodeMap.get(row.node);
+        const issue = nodeInfo && !isNodeAgentHealthy(nodeInfo) ? describeNodeAgentIssue(nodeInfo) : null;
+        return (
+          <div className="mstore:space-y-1 mstore:min-w-0">
+            <div className="mstore:truncate mstore:font-mono mstore:text-xs" title={row.node}>
+              {row.node}
+            </div>
+            <div className="mstore:flex mstore:flex-wrap mstore:items-center mstore:gap-1">
+              {nodeInfo && !hasNodeGPU(nodeInfo) && (
+                <Badge variant="outline" className="mstore:text-[11px] mstore:text-muted-foreground">
+                  无 GPU
+                </Badge>
+              )}
+              {issue && (
+                <Tooltip>
+                  <TooltipTrigger render={<Badge variant="destructive" className="mstore:cursor-help mstore:text-[11px]" />}>
+                    代理异常
+                  </TooltipTrigger>
+                  <TooltipContent>{issue}</TooltipContent>
+                </Tooltip>
+              )}
+            </div>
+          </div>
+        );
+      },
     },
     {
       key: "state",
@@ -378,18 +422,65 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       key: "task",
       title: "最近任务",
       width: 240,
-      render: (row) => row.task ? (
-        <div className="mstore:space-y-1">
-          <div className="mstore:text-sm">{TASK_TYPES[row.task.spec.type]} · {TASK_STATES[row.task.status?.state ?? "pending"]}{row.task.spec.cancelRequested && taskActive(row.task) ? " · 正在取消" : ""}</div>
-          <button className="mstore:break-all mstore:text-left mstore:font-mono mstore:text-xs mstore:text-primary" onClick={() => { setHistory(row); setHistoryOpen(true); }}>{row.task.metadata.name}</button>
-          {row.task.status?.progress !== undefined && <div className="mstore:text-xs">{row.task.status.progress.toFixed(1)}%</div>}
-          {taskActive(row.task) && <div className="mstore:h-1.5 mstore:w-36 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
-            <div className={row.task.status?.progress === undefined ? "mstore-progress-indeterminate mstore:h-full mstore:bg-primary" : "mstore:h-full mstore:bg-primary"} style={row.task.status?.progress === undefined ? undefined : { width: `${row.task.status.progress}%` }} />
-          </div>}
-          {!!row.task.status?.downloadedBytes && <div className="mstore:text-xs">{formatBytes(row.task.status.downloadedBytes)} / {formatBytes(row.task.status.expectedBytes)}</div>}
-          <div className="mstore:break-words mstore:text-xs mstore:text-muted-foreground">{row.task.status?.message}</div>
-        </div>
-      ) : <span className="mstore:text-muted-foreground">无任务</span>,
+      render: (row) => {
+        if (!row.task) return <span className="mstore:text-muted-foreground">无任务</span>;
+        const nodeInfo = nodeMap.get(row.node);
+        const taskState = row.task.status?.state ?? "pending";
+        const agentIssue =
+          taskState === "pending" && nodeInfo && !isNodeAgentHealthy(nodeInfo)
+            ? describeNodeAgentIssue(nodeInfo)
+            : null;
+        return (
+          <div className="mstore:space-y-1">
+            <div className="mstore:text-sm">
+              {TASK_TYPES[row.task.spec.type]} · {TASK_STATES[taskState]}
+              {row.task.spec.cancelRequested && taskActive(row.task) ? " · 正在取消" : ""}
+            </div>
+            <button
+              className="mstore:break-all mstore:text-left mstore:font-mono mstore:text-xs mstore:text-primary"
+              onClick={() => {
+                setHistory(row);
+                setHistoryOpen(true);
+              }}
+            >
+              {row.task.metadata.name}
+            </button>
+            {row.task.status?.progress !== undefined && (
+              <div className="mstore:text-xs">{row.task.status.progress.toFixed(1)}%</div>
+            )}
+            {taskActive(row.task) && !agentIssue && (
+              <div className="mstore:h-1.5 mstore:w-36 mstore:overflow-hidden mstore:rounded-full mstore:bg-muted">
+                <div
+                  className={
+                    row.task.status?.progress === undefined
+                      ? "mstore-progress-indeterminate mstore:h-full mstore:bg-primary"
+                      : "mstore:h-full mstore:bg-primary"
+                  }
+                  style={
+                    row.task.status?.progress === undefined
+                      ? undefined
+                      : { width: `${row.task.status.progress}%` }
+                  }
+                />
+              </div>
+            )}
+            {!!row.task.status?.downloadedBytes && (
+              <div className="mstore:text-xs">
+                {formatBytes(row.task.status.downloadedBytes)} / {formatBytes(row.task.status.expectedBytes)}
+              </div>
+            )}
+            {agentIssue ? (
+              <div className="mstore:break-words mstore:text-xs mstore:text-destructive">
+                阻塞原因：{agentIssue}
+              </div>
+            ) : (
+              <div className="mstore:break-words mstore:text-xs mstore:text-muted-foreground">
+                {row.task.status?.message}
+              </div>
+            )}
+          </div>
+        );
+      },
     },
     {
       key: "relPath",
@@ -436,24 +527,34 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
       width: 112,
       fixed: "right",
       hideable: false,
-      render: (row) => (
+      render: (row) => {
+        const nodeInfo = nodeMap.get(row.node);
+        const nodeHasGPU = !nodeInfo || hasNodeGPU(nodeInfo);
+        return (
         <div className="mstore:flex mstore:items-center mstore:gap-1">
           {row.eligible && !taskActive(row.task) && onDeployModel && (
             <Tooltip>
               <TooltipTrigger
                 render={
-                  <Button
-                    variant="ghost"
-                    size="icon"
-                    className="mstore:size-7"
-                    aria-label="一键部署该模型"
-                    onClick={() => onDeployModel(row, storeConfig.labelPrefix)}
-                  />
+                  <span className="mstore:inline-flex">
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      className="mstore:size-7"
+                      aria-label="一键部署该模型"
+                      disabled={!nodeHasGPU}
+                      onClick={() => onDeployModel(row, storeConfig.labelPrefix)}
+                    >
+                      <Rocket className="mstore:size-3.5" />
+                    </Button>
+                  </span>
                 }
-              >
-                <Rocket className="mstore:size-3.5" />
-              </TooltipTrigger>
-              <TooltipContent>在该节点部署推理服务（自动锁定节点并填入模型路径）</TooltipContent>
+              />
+              <TooltipContent>
+                {nodeHasGPU
+                  ? "在该节点部署推理服务（自动锁定节点并填入模型路径）"
+                  : `节点 ${row.node} 无 GPU，无法在该节点直接部署 GPU 推理服务，请先下载权重到 GPU 节点`}
+              </TooltipContent>
             </Tooltip>
           )}
           {row.task && ["failed", "cancelled"].includes(row.task.status?.state ?? "") && canCreate && (
@@ -492,9 +593,12 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
                 复制节点标签
               </DropdownMenuItem>
               {row.eligible && !taskActive(row.task) && onDeployModel && (
-                <DropdownMenuItem onClick={() => onDeployModel(row, storeConfig.labelPrefix)}>
+                <DropdownMenuItem
+                  disabled={!nodeHasGPU}
+                  onClick={() => onDeployModel(row, storeConfig.labelPrefix)}
+                >
                   <Rocket className="mstore:mr-2 mstore:size-3.5" />
-                  使用此模型部署
+                  {nodeHasGPU ? "使用此模型部署" : "使用此模型部署（当前节点无 GPU）"}
                 </DropdownMenuItem>
               )}
               {row.task && ["failed", "cancelled"].includes(row.task.status?.state ?? "") && canCreate && (
@@ -531,7 +635,8 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
-      ),
+        );
+      },
     },
   ];
 
@@ -709,6 +814,7 @@ export function ModelFileList({ api, canCreate, canDelete, onDeployModel }: Mode
         initialSource={addModal.source}
         api={api}
         nodes={nodes}
+        existingItems={items}
         storeConfig={storeConfig}
         onClose={() => setAddModal((cur) => ({ ...cur, open: false }))}
         onCreated={() => {

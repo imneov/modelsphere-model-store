@@ -103,3 +103,33 @@ subjects:
   - kind: ServiceAccount
     name: {{ include "model-store.server.serviceAccountName" . }}
     namespace: {{ .Release.Namespace }}
+---
+# Scope pod inspection strictly to the release namespace so model-stored can
+# report DaemonSet agent readiness per node without cluster-wide Pod read access.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "model-store.fullname" . }}-server-pods
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "model-store.server.labels" . | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "model-store.fullname" . }}-server-pods
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "model-store.server.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "model-store.fullname" . }}-server-pods
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "model-store.server.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}

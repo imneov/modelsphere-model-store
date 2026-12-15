@@ -34,25 +34,31 @@ import (
 // Server serves the Console model-files plugin backend HTTP API.
 // It reads node inventory and records independent agent operations as ModelTasks.
 type Server struct {
-	cfg          *config.Config
-	kubeClient   kubernetes.Interface
-	dynClient    dynamic.Interface
-	hub          *HubClient
-	logger       *slog.Logger
-	mux          *http.ServeMux
-	catalogMu    sync.Mutex
-	taskMu       sync.Mutex
-	catalogCache map[string]recipeCatalogCache
+	cfg            *config.Config
+	kubeClient     kubernetes.Interface
+	dynClient      dynamic.Interface
+	hub            *HubClient
+	logger         *slog.Logger
+	mux            *http.ServeMux
+	agentNamespace string
+	agentSelector  string
+	catalogMu      sync.Mutex
+	taskMu         sync.Mutex
+	catalogCache   map[string]recipeCatalogCache
 }
 
 type NodeSummary struct {
-	Name       string                `json:"name"`
-	Ready      bool                  `json:"ready"`
-	GPUProduct string                `json:"gpuProduct,omitempty"`
-	GPUCount   string                `json:"gpuCount,omitempty"`
-	ModelDirs  []string              `json:"modelDirs"`
-	Disks      []v1alpha1.DiskStatus `json:"disks,omitempty"`
-	ReadyCount int                   `json:"readyCount"`
+	Name         string                `json:"name"`
+	Ready        bool                  `json:"ready"`
+	NodeReady    bool                  `json:"nodeReady"`
+	AgentReady   *bool                 `json:"agentReady,omitempty"`
+	AgentStatus  string                `json:"agentStatus,omitempty"`
+	AgentMessage string                `json:"agentMessage,omitempty"`
+	GPUProduct   string                `json:"gpuProduct,omitempty"`
+	GPUCount     string                `json:"gpuCount,omitempty"`
+	ModelDirs    []string              `json:"modelDirs"`
+	Disks        []v1alpha1.DiskStatus `json:"disks,omitempty"`
+	ReadyCount   int                   `json:"readyCount"`
 }
 
 type RecipeRef struct {
@@ -140,15 +146,24 @@ func New(cfg *config.Config, kubeClient kubernetes.Interface, dynClient dynamic.
 		hub = NewHubClient()
 	}
 	s := &Server{
-		cfg:        cfg,
-		kubeClient: kubeClient,
-		dynClient:  dynClient,
-		hub:        hub,
-		logger:     logger,
-		mux:        http.NewServeMux(),
+		cfg:            cfg,
+		kubeClient:     kubeClient,
+		dynClient:      dynClient,
+		hub:            hub,
+		logger:         logger,
+		mux:            http.NewServeMux(),
+		agentNamespace: detectPodNamespace(),
+		agentSelector:  strings.TrimSpace(os.Getenv("AGENT_SELECTOR")),
 	}
 	s.registerRoutes()
 	return s
+}
+
+// SetAgentPodLookup configures the namespace and label selector used to inspect
+// DaemonSet agent pods for per-node readiness diagnostics.
+func (s *Server) SetAgentPodLookup(namespace, selector string) {
+	s.agentNamespace = strings.TrimSpace(namespace)
+	s.agentSelector = strings.TrimSpace(selector)
 }
 
 func (s *Server) Handler() http.Handler {
@@ -196,15 +211,31 @@ func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nmByNode := s.listNodeModels(ctx)
+	agentByNode, agentChecked := s.inspectAgentPods(ctx)
 	out := make([]NodeSummary, 0, len(nodes.Items))
 	for i := range nodes.Items {
 		n := &nodes.Items[i]
+		nodeReady := isNodeReady(n)
 		ns := NodeSummary{
 			Name:       n.Name,
-			Ready:      isNodeReady(n),
+			Ready:      nodeReady,
+			NodeReady:  nodeReady,
 			GPUProduct: detectGPUProduct(n.Labels),
 			GPUCount:   detectGPUCount(n.Status.Allocatable),
 			ModelDirs:  s.cfg.ModelDirs,
+		}
+		if agentChecked {
+			if health, ok := agentByNode[n.Name]; ok {
+				ready := health.ready
+				ns.AgentReady = &ready
+				ns.AgentStatus = health.status
+				ns.AgentMessage = health.message
+			} else {
+				ready := false
+				ns.AgentReady = &ready
+				ns.AgentStatus = "Missing"
+				ns.AgentMessage = "no model-store agent pod scheduled on this node"
+			}
 		}
 		if nm, ok := nmByNode[n.Name]; ok {
 			ns.Disks = nm.Status.Disks
@@ -406,6 +437,10 @@ func (s *Server) handleCreateModelFile(w http.ResponseWriter, r *http.Request) {
 	targetNodes = dedupeStrings(targetNodes)
 	if len(targetNodes) == 0 {
 		writeError(w, http.StatusBadRequest, "at least one target node is required")
+		return
+	}
+	if err := s.ensureTargetAgentsReady(ctx, targetNodes); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
 		return
 	}
 
@@ -980,11 +1015,20 @@ func buildSourceURI(source, repo, rawURI string) (string, error) {
 }
 
 func defaultSubdirFromURI(uri string) string {
-	trimmed := uri
-	for _, pref := range []string{"ms://", "hf://", "stage://", "s3://"} {
+	trimmed := strings.TrimRight(uri, "/")
+	for _, pref := range []string{"ms://", "hf://"} {
+		if strings.HasPrefix(trimmed, pref) {
+			rel := strings.Trim(strings.TrimPrefix(trimmed, pref), "/")
+			parts := strings.Split(rel, "/")
+			if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
+				return parts[0] + "/" + parts[1]
+			}
+			return path.Base(rel)
+		}
+	}
+	for _, pref := range []string{"stage://", "s3://"} {
 		trimmed = strings.TrimPrefix(trimmed, pref)
 	}
-	trimmed = strings.TrimRight(trimmed, "/")
 	return path.Base(trimmed)
 }
 
@@ -1018,6 +1062,131 @@ func isNodeReady(n *corev1.Node) bool {
 		}
 	}
 	return false
+}
+
+type agentHealth struct {
+	ready   bool
+	status  string
+	message string
+}
+
+func detectPodNamespace() string {
+	if ns := strings.TrimSpace(os.Getenv("POD_NAMESPACE")); ns != "" {
+		return ns
+	}
+	if data, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil {
+		if ns := strings.TrimSpace(string(data)); ns != "" {
+			return ns
+		}
+	}
+	return ""
+}
+
+func (s *Server) inspectAgentPods(ctx context.Context) (map[string]agentHealth, bool) {
+	if s.kubeClient == nil || s.agentNamespace == "" {
+		return nil, false
+	}
+	selectors := []string{}
+	if s.agentSelector != "" {
+		selectors = append(selectors, s.agentSelector)
+	} else {
+		selectors = append(selectors, "app.kubernetes.io/component=agent", "app.kubernetes.io/name=model-store")
+	}
+
+	var pods []corev1.Pod
+	for _, sel := range selectors {
+		list, err := s.kubeClient.CoreV1().Pods(s.agentNamespace).List(ctx, metav1.ListOptions{LabelSelector: sel})
+		if err != nil {
+			s.logger.Debug("unable to list model-store agent pods", "namespace", s.agentNamespace, "selector", sel, "err", err)
+			return nil, false
+		}
+		if len(list.Items) > 0 {
+			pods = list.Items
+			break
+		}
+	}
+
+	byNode := make(map[string]agentHealth, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Spec.NodeName == "" {
+			continue
+		}
+		health := evaluateAgentPod(pod)
+		if existing, exists := byNode[pod.Spec.NodeName]; exists {
+			if existing.ready && !health.ready {
+				continue
+			}
+			if !existing.ready && !health.ready && pod.DeletionTimestamp != nil {
+				continue
+			}
+		}
+		byNode[pod.Spec.NodeName] = health
+	}
+	return byNode, true
+}
+
+func evaluateAgentPod(pod *corev1.Pod) agentHealth {
+	if pod.DeletionTimestamp != nil {
+		return agentHealth{ready: false, status: "Terminating", message: "agent pod is terminating"}
+	}
+	if pod.Status.Phase == corev1.PodRunning {
+		for _, cond := range pod.Status.Conditions {
+			if cond.Type == corev1.PodReady && cond.Status == corev1.ConditionTrue {
+				return agentHealth{ready: true, status: "Ready"}
+			}
+		}
+	}
+	for _, cs := range append(append([]corev1.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...) {
+		if cs.State.Waiting != nil && cs.State.Waiting.Reason != "" {
+			return agentHealth{
+				ready:   false,
+				status:  cs.State.Waiting.Reason,
+				message: strings.TrimSpace(cs.State.Waiting.Message),
+			}
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.Reason != "" && cs.State.Terminated.ExitCode != 0 {
+			return agentHealth{
+				ready:   false,
+				status:  cs.State.Terminated.Reason,
+				message: strings.TrimSpace(cs.State.Terminated.Message),
+			}
+		}
+	}
+	for _, cond := range pod.Status.Conditions {
+		if (cond.Type == corev1.PodReady || cond.Type == corev1.PodScheduled) && cond.Status == corev1.ConditionFalse {
+			return agentHealth{
+				ready:   false,
+				status:  firstNonEmpty(cond.Reason, string(pod.Status.Phase), "NotReady"),
+				message: strings.TrimSpace(cond.Message),
+			}
+		}
+	}
+	return agentHealth{
+		ready:   false,
+		status:  firstNonEmpty(string(pod.Status.Phase), "NotReady"),
+		message: strings.TrimSpace(pod.Status.Message),
+	}
+}
+
+func (s *Server) ensureTargetAgentsReady(ctx context.Context, targetNodes []string) error {
+	agentByNode, checked := s.inspectAgentPods(ctx)
+	if !checked {
+		return nil
+	}
+	for _, nodeName := range targetNodes {
+		health, ok := agentByNode[nodeName]
+		if !ok {
+			return fmt.Errorf("target node %q model-store agent is not ready (Missing): no model-store agent pod scheduled on this node", nodeName)
+		}
+		if !health.ready {
+			if health.message != "" {
+				return fmt.Errorf("target node %q model-store agent is not ready (%s): %s", nodeName, health.status, health.message)
+			}
+			return fmt.Errorf("target node %q model-store agent is not ready (%s)", nodeName, health.status)
+		}
+	}
+	return nil
 }
 
 func detectGPUProduct(labels map[string]string) string {

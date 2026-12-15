@@ -878,3 +878,137 @@ func TestFetchRepoSizeAndDownloadingProgress(t *testing.T) {
 		t.Fatalf("items = %+v, want expectedBytes=3500", res.Items)
 	}
 }
+
+func TestListNodesAgentHealthAndCreateGuard(t *testing.T) {
+	cfg := config.Default()
+	cfg.ModelDirs = []string{"/data/model"}
+
+	nodeHealthy := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "h800-01",
+			Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H800"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	nodeBrokenAgent := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "h800-36",
+			Labels: map[string]string{"nvidia.com/gpu.product": "NVIDIA-H800"},
+		},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	nodeMissingAgent := &corev1.Node{
+		ObjectMeta: metav1.ObjectMeta{Name: "cpu-01"},
+		Status: corev1.NodeStatus{
+			Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}},
+		},
+	}
+
+	podHealthy := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "model-store-agent-ok",
+			Namespace: "console-system",
+			Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+		},
+		Spec: corev1.PodSpec{NodeName: "h800-01"},
+		Status: corev1.PodStatus{
+			Phase:      corev1.PodRunning,
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+		},
+	}
+	podImagePull := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "model-store-agent-bad",
+			Namespace: "console-system",
+			Labels:    map[string]string{"app.kubernetes.io/component": "agent"},
+		},
+		Spec: corev1.PodSpec{NodeName: "h800-36"},
+		Status: corev1.PodStatus{
+			Phase: corev1.PodPending,
+			ContainerStatuses: []corev1.ContainerStatus{{
+				Name: "agent",
+				State: corev1.ContainerState{
+					Waiting: &corev1.ContainerStateWaiting{
+						Reason:  "ImagePullBackOff",
+						Message: "Back-off pulling image \"ghcr.io/modelsphere/model-store:0.2.1\"",
+					},
+				},
+			}},
+		},
+	}
+
+	kube := kubefake.NewSimpleClientset(nodeHealthy, nodeBrokenAgent, nodeMissingAgent, podHealthy, podImagePull)
+	dyn := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{
+			v1alpha1.NodeModelGVR:   "NodeModelList",
+			v1alpha1.ModelTaskGVR:   "ModelTaskList",
+			v1alpha1.ModelSourceGVR: "ModelSourceList",
+		},
+	)
+
+	srv := New(cfg, kube, dyn, nil, nil)
+	srv.SetAgentPodLookup("console-system", "app.kubernetes.io/component=agent")
+	h := srv.Handler()
+
+	// 1. GET /api/v1/nodes splits nodeReady and agentReady with exact diagnostics.
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/nodes", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /nodes = %d: %s", rec.Code, rec.Body.String())
+	}
+	var nodeResp struct {
+		Items []NodeSummary `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &nodeResp); err != nil {
+		t.Fatal(err)
+	}
+	byName := map[string]NodeSummary{}
+	for _, item := range nodeResp.Items {
+		byName[item.Name] = item
+	}
+	if ok := byName["h800-01"]; !ok.NodeReady || ok.AgentReady == nil || !*ok.AgentReady || ok.AgentStatus != "Ready" {
+		t.Fatalf("h800-01 = %+v, want nodeReady=true agentReady=true status=Ready", ok)
+	}
+	if bad := byName["h800-36"]; !bad.NodeReady || bad.AgentReady == nil || *bad.AgentReady || bad.AgentStatus != "ImagePullBackOff" || !strings.Contains(bad.AgentMessage, "Back-off pulling image") {
+		t.Fatalf("h800-36 = %+v, want agentReady=false ImagePullBackOff", bad)
+	}
+	if miss := byName["cpu-01"]; !miss.NodeReady || miss.AgentReady == nil || *miss.AgentReady || miss.AgentStatus != "Missing" {
+		t.Fatalf("cpu-01 = %+v, want agentReady=false Missing", miss)
+	}
+
+	// 2. POST /api/v1/model-files rejects nodes whose agent is unhealthy.
+	badBody, _ := json.Marshal(CreateModelFileRequest{
+		Source: "modelscope",
+		Repo:   "Qwen/Qwen3.6-35B-A3B",
+		Nodes:  []string{"h800-36"},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(badBody)))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), "ImagePullBackOff") {
+		t.Fatalf("POST to broken node = %d: %s, want 409 ImagePullBackOff", rec.Code, rec.Body.String())
+	}
+
+	// 3. POST /api/v1/model-files to healthy node succeeds and defaults subdir to <org>/<repo>.
+	okBody, _ := json.Marshal(CreateModelFileRequest{
+		Source: "modelscope",
+		Repo:   "Qwen/Qwen3.6-35B-A3B",
+		Nodes:  []string{"h800-01"},
+	})
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/model-files", bytes.NewReader(okBody)))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("POST to healthy node = %d: %s", rec.Code, rec.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if created["targetSubdir"] != "Qwen/Qwen3.6-35B-A3B" {
+		t.Fatalf("targetSubdir = %v, want Qwen/Qwen3.6-35B-A3B", created["targetSubdir"])
+	}
+}

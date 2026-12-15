@@ -17,6 +17,10 @@ export interface DiskStatus {
 export interface NodeSummary {
   name: string;
   ready: boolean;
+  nodeReady?: boolean;
+  agentReady?: boolean;
+  agentStatus?: string;
+  agentMessage?: string;
   gpuProduct?: string;
   gpuCount?: string;
   modelDirs: string[];
@@ -275,6 +279,65 @@ export function suggestSubdir(repo: string): string {
   if (!clean) return "";
   const parts = clean.split("/");
   return parts[parts.length - 1] ?? clean;
+}
+
+export function suggestRepoSubdir(repo: string): string {
+  const clean = repo.trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) return "";
+  const parts = clean.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    return `${parts[0]}/${parts[1]}`;
+  }
+  return parts[0] ?? "";
+}
+
+export function hasNodeGPU(node?: NodeSummary): boolean {
+  if (!node) return false;
+  if (node.gpuProduct && node.gpuProduct.trim() !== "") return true;
+  const count = Number(node.gpuCount);
+  return Number.isFinite(count) && count > 0;
+}
+
+export function isNodeAgentHealthy(node?: NodeSummary): boolean {
+  if (!node) return false;
+  if (node.ready === false || node.nodeReady === false) return false;
+  if (node.agentReady === false) return false;
+  return true;
+}
+
+export function describeNodeAgentIssue(node?: NodeSummary): string | null {
+  if (!node) return null;
+  if (node.nodeReady === false || node.ready === false) {
+    return "Kubernetes 节点未就绪";
+  }
+  if (node.agentReady === false) {
+    const reason =
+      node.agentStatus === "Missing"
+        ? "未调度 model-store 下载代理 Pod"
+        : node.agentStatus || "NotReady";
+    return node.agentMessage
+      ? `下载代理未就绪：${reason}（${node.agentMessage}）`
+      : `下载代理未就绪：${reason}`;
+  }
+  return null;
+}
+
+function maxAvailableDiskBytes(node: NodeSummary): number {
+  if (!node.disks?.length) return 0;
+  return node.disks.reduce((best, disk) => Math.max(best, disk.availableBytes || 0), 0);
+}
+
+export function pickPreferredNode(nodes: NodeSummary[]): string {
+  const healthy = nodes.filter(isNodeAgentHealthy);
+  if (!healthy.length) return "";
+  const sorted = [...healthy].sort((a, b) => {
+    const gpuDiff = Number(hasNodeGPU(b)) - Number(hasNodeGPU(a));
+    if (gpuDiff !== 0) return gpuDiff;
+    const diskDiff = maxAvailableDiskBytes(b) - maxAvailableDiskBytes(a);
+    if (diskDiff !== 0) return diskDiff;
+    return a.name.localeCompare(b.name);
+  });
+  return sorted[0]?.name ?? "";
 }
 
 export function previewLabelKey(relPath: string): string {

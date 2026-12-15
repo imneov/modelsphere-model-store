@@ -36,13 +36,19 @@ import {
   TooltipTrigger,
 } from "@modelsphere/ui";
 import {
+  describeNodeAgentIssue,
   formatBytes,
   formatCompactCount,
   formatRelativeTime,
+  hasNodeGPU,
+  isNodeAgentHealthy,
+  pickPreferredNode,
   previewLabelKey,
+  suggestRepoSubdir,
   suggestSubdir,
   type HubModel,
   type HubReadmeResponse,
+  type ModelFileItem,
   type ModelStoreApi,
   type NodeSummary,
   type SourceProvider,
@@ -55,6 +61,7 @@ interface AddModelFileModalProps {
   initialSource?: SourceProvider;
   api: ModelStoreApi;
   nodes: NodeSummary[];
+  existingItems?: ModelFileItem[];
   storeConfig: StoreConfig;
   onClose: () => void;
   onCreated: () => void;
@@ -77,6 +84,7 @@ export function AddModelFileModal({
   initialSource = "modelscope",
   api,
   nodes,
+  existingItems = [],
   storeConfig,
   onClose,
   onCreated,
@@ -97,7 +105,7 @@ export function AddModelFileModal({
   const [readmeLoading, setReadmeLoading] = useState(false);
   const [readmeData, setReadmeData] = useState<HubReadmeResponse | null>(null);
   const [customRepo, setCustomRepo] = useState("");
-  const [selectedNode, setSelectedNode] = useState(nodes[0]?.name ?? "");
+  const [selectedNode, setSelectedNode] = useState(() => pickPreferredNode(nodes));
   const [targetDir, setTargetDir] = useState(storeConfig.modelDirs[0] ?? "");
   const [targetSubdir, setTargetSubdir] = useState("");
   const [subdirTouched, setSubdirTouched] = useState(false);
@@ -130,11 +138,13 @@ export function AddModelFileModal({
   }, [open, initialSource, storeConfig.downloaderEnabled]);
 
   useEffect(() => {
-    setSelectedNode((current) =>
-      nodes.some((node) => node.name === current)
-        ? current
-        : (nodes[0]?.name ?? ""),
-    );
+    setSelectedNode((current) => {
+      const currentInfo = nodes.find((node) => node.name === current);
+      if (currentInfo && isNodeAgentHealthy(currentInfo)) {
+        return current;
+      }
+      return pickPreferredNode(nodes);
+    });
   }, [nodes]);
 
   const currentNode = nodes.find((node) => node.name === selectedNode);
@@ -252,7 +262,7 @@ export function AddModelFileModal({
 
   const activeRepo = selectedModel?.id ?? customRepo;
   useEffect(() => {
-    if (!subdirTouched) setTargetSubdir(suggestSubdir(activeRepo));
+    if (!subdirTouched) setTargetSubdir(suggestRepoSubdir(activeRepo));
   }, [activeRepo, subdirTouched]);
 
   const currentDisk =
@@ -273,9 +283,24 @@ export function AddModelFileModal({
       return cleanLocalPath === root || cleanLocalPath.startsWith(`${root}/`);
     });
 
+  const unhealthyNodes = nodes.filter((node) => !isNodeAgentHealthy(node));
+  const selectedNodeHealthy = isNodeAgentHealthy(currentNode);
+  const existingDuplicate = existingItems.find(
+    (item) =>
+      item.node === selectedNode &&
+      item.fullPath === (source === "local" ? cleanLocalPath : finalPath),
+  );
+
   const handleSave = async () => {
     if (!selectedNode) {
-      setSubmitError("请选择目标节点");
+      setSubmitError("暂无可用的健康节点，请先排查节点下载代理状态");
+      return;
+    }
+    if (!selectedNodeHealthy) {
+      setSubmitError(
+        describeNodeAgentIssue(currentNode) ??
+          `节点 ${selectedNode} 当前不可用，请更换其他健康节点`,
+      );
       return;
     }
     if (source === "local") {
@@ -345,23 +370,35 @@ export function AddModelFileModal({
         }}
       >
         <SelectTrigger id="mstore-model-node" className="mstore:w-full">
-          <SelectValue placeholder="选择目标节点" />
+          <SelectValue placeholder={unhealthyNodes.length === nodes.length && nodes.length > 0 ? "暂无代理就绪的节点" : "选择目标节点"} />
         </SelectTrigger>
         <SelectContent>
-          {nodes.map((node) => (
-            <SelectItem key={node.name} value={node.name}>
-              {node.name}
-              {node.gpuProduct
-                ? ` · ${node.gpuProduct}${node.gpuCount ? ` × ${node.gpuCount}` : ""}`
-                : ""}
-            </SelectItem>
-          ))}
+          {nodes.map((node) => {
+            const healthy = isNodeAgentHealthy(node);
+            const gpuText = hasNodeGPU(node)
+              ? `${node.gpuProduct || "GPU"}${node.gpuCount ? ` × ${node.gpuCount}` : ""}`
+              : "无 GPU（仅存文件）";
+            const issueTag = !healthy
+              ? ` · ${node.nodeReady === false || !node.ready ? "节点未就绪" : `代理未就绪（${node.agentStatus || "NotReady"}）`}`
+              : "";
+            return (
+              <SelectItem key={node.name} value={node.name} disabled={!healthy}>
+                {node.name} · {gpuText}
+                {issueTag}
+              </SelectItem>
+            );
+          })}
         </SelectContent>
       </Select>
-      {currentNode?.gpuProduct && (
+      {currentNode && hasNodeGPU(currentNode) && (
         <p className="mstore:text-xs mstore:text-muted-foreground">
-          GPU：{currentNode.gpuProduct}
+          GPU：{currentNode.gpuProduct || "GPU"}
           {currentNode.gpuCount ? ` × ${currentNode.gpuCount}` : ""}
+        </p>
+      )}
+      {currentNode && !hasNodeGPU(currentNode) && (
+        <p className="mstore:text-xs mstore:text-amber-600 dark:mstore:text-amber-400">
+          该节点无 GPU（仅用于存储权重文件），无法在该节点直接启动 GPU 推理服务。
         </p>
       )}
       {currentDisk && (
@@ -369,6 +406,33 @@ export function AddModelFileModal({
           磁盘可用：{formatBytes(currentDisk.availableBytes)} /{" "}
           {formatBytes(currentDisk.totalBytes)}
         </p>
+      )}
+      {unhealthyNodes.length > 0 && (
+        <Alert variant="warning">
+          <AlertDescription className="mstore:space-y-1 mstore:text-xs">
+            <p className="mstore:font-medium">
+              以下节点已自动置灰，不可选为下载目标（请联系管理员排查 model-store DaemonSet）：
+            </p>
+            <ul className="mstore:list-disc mstore:space-y-0.5 mstore:pl-4">
+              {unhealthyNodes.map((node) => (
+                <li key={node.name} className="mstore:break-words">
+                  <span className="mstore:font-mono">{node.name}</span>：
+                  {describeNodeAgentIssue(node)}
+                </li>
+              ))}
+            </ul>
+          </AlertDescription>
+        </Alert>
+      )}
+      {existingDuplicate && (
+        <Alert>
+          <AlertDescription className="mstore:break-words mstore:text-xs">
+            节点 <span className="mstore:font-mono">{existingDuplicate.node}</span> 已存在目录{" "}
+            <span className="mstore:font-mono">{existingDuplicate.fullPath}</span>（状态：
+            {existingDuplicate.file.state === "ready" ? "Ready" : existingDuplicate.file.state}
+            ），可直接前往列表部署，或修改本地目录名避免覆盖。
+          </AlertDescription>
+        </Alert>
       )}
     </div>
   );
@@ -627,10 +691,25 @@ export function AddModelFileModal({
                     {searchLoading ? (
                       <LoadingBlock />
                     ) : searchError ? (
-                      <Alert variant="warning">
-                        <AlertDescription>
-                          无法连接远程模型库：{searchError}
-                          。可在下载目标中手动填写仓库 ID。
+                      <Alert variant="warning" className="mstore:min-w-0">
+                        <AlertDescription className="mstore:min-w-0 mstore:space-y-2 mstore:break-words mstore:text-xs">
+                          <p className="mstore:break-all">
+                            无法连接远程模型库：{searchError}。可在右侧下载目标中手动填写仓库 ID。
+                          </p>
+                          {source === "huggingface" && (
+                            <Button
+                              type="button"
+                              variant="outline"
+                              size="sm"
+                              onClick={() => {
+                                setSource("modelscope");
+                                setSearchError("");
+                                setPage(1);
+                              }}
+                            >
+                              一键切换至 ModelScope
+                            </Button>
+                          )}
                         </AlertDescription>
                       </Alert>
                     ) : models.length === 0 ? (
@@ -817,7 +896,7 @@ export function AddModelFileModal({
                           setTargetSubdir(event.currentTarget.value);
                           setSubdirTouched(true);
                         }}
-                        placeholder="Qwen3-32B"
+                        placeholder="Qwen/Qwen3-32B"
                       />
                     </div>
                     <dl className="mstore-config-preview mstore-target-preview">
@@ -847,7 +926,7 @@ export function AddModelFileModal({
               预热此模型，核验就绪后发布调度标签
             </label>
             <SheetCancelButton disabled={submitting}>取消</SheetCancelButton>
-            <Button onClick={handleSave} disabled={submitting}>
+            <Button onClick={handleSave} disabled={submitting || !selectedNode || !selectedNodeHealthy}>
               {submitting
                 ? "提交中…"
                 : source === "local"
